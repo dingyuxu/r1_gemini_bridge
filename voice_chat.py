@@ -1,0 +1,247 @@
+"""
+Stage 1：纯语音对话（不挂任何机器人工具）。
+
+    MIC_SOURCE=mac        Mac 麦克风(音频流) ──► Gemini Live ──► Gemini 语音 ──► 扬声器
+    MIC_SOURCE=robot_asr  R1 麦克风 → 宇树 ASR → rt/audio_msg(文字) ──► Gemini Live ──► Gemini 语音 ──► 扬声器
+    SPEAKER=mac|r1        扬声器在 Mac 还是机器人
+
+用法:  .venv/bin/python voice_chat.py
+       说话即可。Ctrl-C 退出。
+
+验证点:
+  1. 能听懂中文/英文
+  2. 用语音回答（不是文字）
+  3. 你插话时它会停下来听
+  4. 多轮之间有记忆
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+
+import numpy as np
+import sounddevice as sd
+from dotenv import load_dotenv
+from google.genai import types
+
+load_dotenv(".env")
+from gemini_client import make_client, model_name  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger("voice")
+
+IN_RATE = 16000    # 发给 Gemini 的采样率
+OUT_RATE = 24000   # Gemini 返回语音的采样率
+CHUNK_MS = 50
+
+# 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
+# 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
+HALF_DUPLEX = os.getenv("HALF_DUPLEX", "1") == "1"
+# 播完后再静音这么久，等余音消失。R1 扬声器走网络推流有缓冲延迟，要留更久
+TAIL_MS = int(os.getenv("TAIL_MS", "1500" if os.getenv("SPEAKER", "mac") == "r1" else "400"))
+SPEAKER = os.getenv("SPEAKER", "mac")        # mac = 本机扬声器 / r1 = 机器人扬声器
+MIC_SOURCE = os.getenv("MIC_SOURCE", "mac")  # mac = Mac 麦克风音频 / robot_asr = 机器人内置 ASR 文字
+ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
+ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
+VOICE = os.getenv("VOICE", "Zephyr")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
+LANG = os.getenv("LANG_CODE", "cmn-CN")      # 普通话；英文用 en-US
+
+SYSTEM_PROMPT = (
+    "You are the voice of a Unitree R1 humanoid robot. "
+    "Reply in Mandarin Chinese (普通话) by default; switch to English only if the user speaks English. "
+    "Keep answers short — one or two sentences — because you are talking out loud. "
+    "You cannot move yet; if asked to move, say that motion control is not connected."
+)
+
+
+class VoiceChat:
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
+        self.spk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.mic_device = int(os.getenv("MIC_DEVICE")) if os.getenv("MIC_DEVICE") else None
+        self.speaking_until = 0.0   # 单调时钟：在此之前认为 Gemini 正在说话
+        self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
+        self.r1_speaker = None
+        self.r1_asr = None
+
+    # ---------- 麦克风 ----------
+    def _mic_cb(self, indata, frames, t, status):
+        pcm = (indata[:, 0] * 32767).astype(np.int16).tobytes()
+        try:
+            self.loop.call_soon_threadsafe(self.mic_q.put_nowait, pcm)
+        except asyncio.QueueFull:
+            pass
+
+    async def mic_loop(self, session):
+        muted = False
+        while True:
+            chunk = await self.mic_q.get()
+            now_muted = HALF_DUPLEX and self.loop.time() < self.speaking_until
+            if now_muted != muted:
+                muted = now_muted
+                print("\n🔇 (Gemini 在说话，麦克风已静音)" if muted else "\n🎤 (可以说话了)", flush=True)
+            if muted:
+                # 发静音帧而不是直接丢弃：保持音频流连续，服务端 VAD 不会因断流而漏掉你开口的前几百毫秒
+                chunk = b"\x00" * len(chunk)
+            await session.send_realtime_input(
+                audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
+            )
+
+    async def robot_asr_loop(self, session):
+        """机器人 ASR 文字 -> 作为用户轮次发给 Gemini。"""
+        from r1_asr import R1Asr
+        asr = R1Asr(self.loop, ROBOT_IFACE, min_confidence=ASR_MIN_CONF)
+        await asyncio.to_thread(asr.start)
+        self.r1_asr = asr
+        print("\n🎤 (对着机器人说话)", flush=True)
+        while True:
+            r = await asr.queue.get()
+            speaking = self.loop.time() < self.speaking_until
+            if speaking and HALF_DUPLEX:
+                # 机器人正在播 Gemini 的声音，ASR 听到的多半是它自己 -> 丢弃
+                log.info("🔇 忽略(Gemini 说话中): %r", r.text)
+                continue
+            if speaking:
+                # 允许打断：停掉播放，再把新话发过去
+                self.spk_q.put_nowait(None)
+                self.speaking_until = 0.0
+                self.audio_end = 0.0
+            print(f"\n🎤 你(机器人ASR, conf={r.confidence:.2f}, angle={r.angle:.0f}°): {r.text}", flush=True)
+            await session.send_client_content(
+                turns=types.Content(role="user", parts=[types.Part(text=r.text)]),
+                turn_complete=True,
+            )
+
+    # ---------- 扬声器 ----------
+    def _mark_speaking(self, data: bytes):
+        """估算这块音频播完的时刻，用于半双工静音。"""
+        dur = len(data) / 2 / OUT_RATE
+        now = self.loop.time()
+        # audio_end 只累计音频本身的时长；TAIL_MS 只在最后加一次，不能每块都加
+        self.audio_end = max(self.audio_end, now) + dur
+        self.speaking_until = self.audio_end + TAIL_MS / 1000
+
+    async def speaker_loop(self):
+        if SPEAKER == "r1":
+            await self._speaker_loop_r1()
+        else:
+            await self._speaker_loop_mac()
+
+    async def _speaker_loop_mac(self):
+        with sd.RawOutputStream(samplerate=OUT_RATE, channels=1, dtype="int16") as out:
+            while True:
+                data = await self.spk_q.get()
+                if data is None:  # 打断信号：清空积压
+                    while not self.spk_q.empty():
+                        self.spk_q.get_nowait()
+                    continue
+                self._mark_speaking(data)
+                await asyncio.to_thread(out.write, data)
+
+    async def _speaker_loop_r1(self):
+        from r1_audio import R1Speaker
+        spk = await asyncio.to_thread(R1Speaker, ROBOT_IFACE)
+        self.r1_speaker = spk
+        while True:
+            data = await self.spk_q.get()
+            if data is None:
+                while not self.spk_q.empty():
+                    self.spk_q.get_nowait()
+                await asyncio.to_thread(spk.stop)
+                continue
+            self._mark_speaking(data)
+            await asyncio.to_thread(spk.play, data)
+
+    # ---------- 接收 ----------
+    async def receive_loop(self, session):
+        while True:
+            async for msg in session.receive():
+                sc = msg.server_content
+                if not sc:
+                    continue
+                if sc.interrupted:
+                    log.info("⏹  你打断了它")
+                    self.spk_q.put_nowait(None)
+                    self.speaking_until = 0.0
+                    self.audio_end = 0.0
+                    continue
+                if sc.input_transcription and sc.input_transcription.text:
+                    print(f"\n🎤 你: {sc.input_transcription.text}", flush=True)
+                if sc.output_transcription and sc.output_transcription.text:
+                    print(f"🤖 Gemini: {sc.output_transcription.text}", end="", flush=True)
+                if sc.model_turn and sc.model_turn.parts:
+                    for p in sc.model_turn.parts:
+                        if p.inline_data and p.inline_data.data:
+                            self.spk_q.put_nowait(p.inline_data.data)
+                if sc.turn_complete:
+                    print(flush=True)
+                    if SPEAKER == "r1" and getattr(self, "r1_speaker", None):
+                        await asyncio.to_thread(self.r1_speaker.flush)
+
+    # ---------- 主流程 ----------
+    async def run(self):
+        client = make_client()
+        config = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            system_instruction=types.Content(parts=[types.Part(text=SYSTEM_PROMPT)]),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            speech_config=types.SpeechConfig(
+                language_code=LANG,
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
+                ),
+            ),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    prefix_padding_ms=300,   # 判定开口后，往前多保留 300ms，避免吞掉第一个字
+                    silence_duration_ms=800,  # 静音 800ms 才算说完，避免中间停顿被截断
+                )
+            ),
+        )
+        model = model_name()
+        log.info("voice=%s lang=%s half_duplex=%s speaker=%s mic=%s", VOICE, LANG, HALF_DUPLEX, SPEAKER, MIC_SOURCE)
+        log.info("Connecting to %s ...", model)
+        async with client.aio.live.connect(model=model, config=config) as session:
+            mic = None
+            tasks = [
+                asyncio.create_task(self.receive_loop(session)),
+                asyncio.create_task(self.speaker_loop()),
+            ]
+            if MIC_SOURCE == "robot_asr":
+                tasks.append(asyncio.create_task(self.robot_asr_loop(session)))
+            else:
+                mic = sd.InputStream(samplerate=IN_RATE, channels=1, dtype="float32",
+                                     blocksize=IN_RATE * CHUNK_MS // 1000,
+                                     device=self.mic_device, callback=self._mic_cb)
+                mic.start()
+                tasks.append(asyncio.create_task(self.mic_loop(session)))
+            log.info("✅ 已连接。开始说话吧（Ctrl-C 退出）")
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for t in tasks:
+                    t.cancel()
+                if mic:
+                    mic.stop(); mic.close()
+                if self.r1_asr:
+                    self.r1_asr.stop()
+
+
+async def _amain():
+    await VoiceChat().run()
+
+
+def main():
+    try:
+        asyncio.run(_amain())
+    except KeyboardInterrupt:
+        print("\n👋 bye")
+
+
+if __name__ == "__main__":
+    main()

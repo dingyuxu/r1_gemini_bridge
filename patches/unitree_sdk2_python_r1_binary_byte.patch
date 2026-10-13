@@ -1,0 +1,23 @@
+diff --git a/unitree_sdk2py/idl/unitree_api/msg/dds_/_Request_.py b/unitree_sdk2py/idl/unitree_api/msg/dds_/_Request_.py
+index 39c6b43..4544241 100644
+--- a/unitree_sdk2py/idl/unitree_api/msg/dds_/_Request_.py
++++ b/unitree_sdk2py/idl/unitree_api/msg/dds_/_Request_.py
+@@ -24,5 +24,5 @@ import cyclonedds.idl.types as types
+ class Request_(idl.IdlStruct, typename="unitree_api.msg.dds_.Request_"):
+     header: 'unitree_sdk2py.idl.unitree_api.msg.dds_.RequestHeader_'
+     parameter: str
+-    binary: types.sequence[types.uint8]
++    binary: types.sequence[types.byte]
+ 
+diff --git a/unitree_sdk2py/idl/unitree_api/msg/dds_/_Response_.py b/unitree_sdk2py/idl/unitree_api/msg/dds_/_Response_.py
+index c743651..95cde66 100644
+--- a/unitree_sdk2py/idl/unitree_api/msg/dds_/_Response_.py
++++ b/unitree_sdk2py/idl/unitree_api/msg/dds_/_Response_.py
+@@ -23,6 +23,6 @@ import cyclonedds.idl.types as types
+ class Response_(idl.IdlStruct, typename="unitree_api.msg.dds_.Response_"):
+     header: 'unitree_sdk2py.idl.unitree_api.msg.dds_.ResponseHeader_'
+     data: str
+-    binary: types.sequence[types.uint8]
++    binary: types.sequence[types.byte]
+ 
+ 
