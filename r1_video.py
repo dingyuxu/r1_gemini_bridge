@@ -48,7 +48,11 @@ class R1Camera:
             try:
                 code, data = vc.GetImageSample()
                 if code == 0 and data:
-                    jpg = self._shrink(bytes(data))
+                    raw = bytes(data)
+                    if not raw.endswith(b"\xff\xd9"):   # R1 偶尔吐出被截断的 JPEG，直接丢弃
+                        fails += 1
+                        continue
+                    jpg = self._shrink(raw)
                     if jpg:
                         with self._lock:
                             self._frame = jpg

@@ -44,6 +44,7 @@ SPEAKER = os.getenv("SPEAKER", "mac")        # mac = 本机扬声器 / r1 = 机�
 MIC_SOURCE = os.getenv("MIC_SOURCE", "mac")  # mac = Mac 麦克风音频 / robot_asr = 机器人内置 ASR 文字
 VIDEO_SOURCE = os.getenv("VIDEO_SOURCE", "off")  # off / mac = Mac 摄像头 / r1 = 机器人前置相机
 VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 fps 足够看懂场景，省带宽
+ACTIONS = os.getenv("ACTIONS", "1") == "1"       # 1 = 允许安全动作(挥手/握手/头灯/停止)；0 = 纯对话
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
 VOICE = os.getenv("VOICE", "Zephyr")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
@@ -54,7 +55,13 @@ SYSTEM_PROMPT = (
     "Reply in Mandarin Chinese (普通话) by default; switch to English only if the user speaks English. "
     "Keep answers short — one or two sentences — because you are talking out loud. "
     "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check. "
-    "You cannot move yet; if asked to move, say that motion control is not connected."
+    "You cannot walk or move around; if asked to walk, say locomotion is not enabled yet."
+)
+ACTIONS_PROMPT = (
+    " You can perform a few physical actions via tools: wave_hand, shake_hand, set_led (head light color), and stop. "
+    "Use them when the user asks (e.g. 挥挥手 / 握个手 / 把灯变成蓝色) or when a greeting naturally calls for a wave. "
+    "Call the tool first, then briefly say what you did. Never call wave_hand or shake_hand more than once per request. "
+    "If the user says 停 / stop, call stop immediately."
 )
 VISION_PROMPT = (
     " You continuously receive frames from the robot's front camera. "
@@ -72,6 +79,7 @@ class VoiceChat:
         self.speaking_until = 0.0   # 单调时钟：在此之前认为 Gemini 正在说话
         self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
         self.r1_speaker = None
+        self.actions = None
         self.r1_asr = None
 
     # ---------- 麦克风 ----------
@@ -187,10 +195,37 @@ class VoiceChat:
             if sent == 1:
                 log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", VIDEO_SOURCE, VIDEO_FPS, len(frame) // 1024)
 
+    # ---------- 动作 ----------
+    def _make_actions(self):
+        if not ACTIONS:
+            return None
+        from robot import make_backend
+        from safe_actions import SafeActions
+        backend = make_backend()                    # 尊重 ROBOT_MODE=sim/real
+        led_fn = self.r1_speaker.led if (SPEAKER == "r1" and self.r1_speaker) else None
+        return SafeActions(backend, led_fn)
+
+    async def _handle_tool_calls(self, session, calls):
+        if self.actions is None:
+            self.actions = await asyncio.to_thread(self._make_actions)
+        responses = []
+        for call in calls:
+            args = dict(call.args or {})
+            print(f"\n🦾 动作: {call.name}({', '.join(f'{k}={v}' for k, v in args.items())})", flush=True)
+            if self.actions is None:
+                result = {"ok": False, "error": "actions disabled (ACTIONS=0)"}
+            else:
+                result = await asyncio.to_thread(self.actions.execute, call.name, args)
+            responses.append(types.FunctionResponse(id=call.id, name=call.name, response=result))
+        await session.send_tool_response(function_responses=responses)
+
     # ---------- 接收 ----------
     async def receive_loop(self, session):
         while True:
             async for msg in session.receive():
+                if msg.tool_call and msg.tool_call.function_calls:
+                    await self._handle_tool_calls(session, msg.tool_call.function_calls)
+                    continue
                 sc = msg.server_content
                 if not sc:
                     continue
@@ -223,10 +258,16 @@ class VoiceChat:
         client = make_client()
         from location import get_location
         loc = await asyncio.to_thread(get_location)
-        prompt = SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "") + (VISION_PROMPT if VIDEO_SOURCE != "off" else "")
+        prompt = (SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "")
+                  + (VISION_PROMPT if VIDEO_SOURCE != "off" else "")
+                  + (ACTIONS_PROMPT if ACTIONS else ""))
+        from safe_actions import SAFE_TOOL_DECLARATIONS
+        tools = [{"google_search": {}}]  # grounding：天气、新闻等实时信息走 Google 搜索
+        if ACTIONS:
+            tools += SAFE_TOOL_DECLARATIONS
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
-            tools=[{"google_search": {}}],  # grounding：天气、新闻等实时信息走 Google 搜索
+            tools=tools,
             system_instruction=types.Content(parts=[types.Part(text=prompt)]),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
@@ -246,7 +287,8 @@ class VoiceChat:
             ),
         )
         model = model_name()
-        log.info("voice=%s lang=%s half_duplex=%s speaker=%s mic=%s video=%s", VOICE, LANG, HALF_DUPLEX, SPEAKER, MIC_SOURCE, VIDEO_SOURCE)
+        log.info("voice=%s lang=%s half_duplex=%s speaker=%s mic=%s video=%s actions=%s robot_mode=%s",
+                 VOICE, LANG, HALF_DUPLEX, SPEAKER, MIC_SOURCE, VIDEO_SOURCE, ACTIONS, os.getenv("ROBOT_MODE", "sim"))
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             mic = None
