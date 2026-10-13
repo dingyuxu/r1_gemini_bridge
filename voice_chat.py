@@ -42,6 +42,8 @@ HALF_DUPLEX = os.getenv("HALF_DUPLEX", "1") == "1"
 TAIL_MS = int(os.getenv("TAIL_MS", "1500" if os.getenv("SPEAKER", "mac") == "r1" else "400"))
 SPEAKER = os.getenv("SPEAKER", "mac")        # mac = 本机扬声器 / r1 = 机器人扬声器
 MIC_SOURCE = os.getenv("MIC_SOURCE", "mac")  # mac = Mac 麦克风音频 / robot_asr = 机器人内置 ASR 文字
+VIDEO_SOURCE = os.getenv("VIDEO_SOURCE", "off")  # off / mac = Mac 摄像头 / r1 = 机器人前置相机
+VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 fps 足够看懂场景，省带宽
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
 VOICE = os.getenv("VOICE", "Zephyr")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
@@ -53,6 +55,11 @@ SYSTEM_PROMPT = (
     "Keep answers short — one or two sentences — because you are talking out loud. "
     "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check. "
     "You cannot move yet; if asked to move, say that motion control is not connected."
+)
+VISION_PROMPT = (
+    " You continuously receive frames from the robot's front camera. "
+    "When the user asks what you see, who is there, or about objects/text in front of you, "
+    "answer from the latest frame. Do not describe the camera unprompted."
 )
 
 
@@ -155,6 +162,31 @@ class VoiceChat:
             self._mark_speaking(data)
             await asyncio.to_thread(spk.play, data)
 
+    # ---------- 视频 ----------
+    def _make_camera(self):
+        if VIDEO_SOURCE == "r1":
+            from r1_video import R1Camera
+            return R1Camera(ROBOT_IFACE, fps=max(VIDEO_FPS, 1.0))
+        if VIDEO_SOURCE == "mac":
+            from sensors import Camera
+            return Camera(os.getenv("CAMERA_SOURCE", "0"))
+        return None
+
+    async def video_loop(self, session, cam):
+        """按 VIDEO_FPS 把最新一帧 JPEG 推给 Gemini；没有新帧就不发。"""
+        last = None
+        sent = 0
+        while True:
+            await asyncio.sleep(1.0 / VIDEO_FPS)
+            frame = cam.latest_jpeg()
+            if not frame or frame is last:
+                continue
+            last = frame
+            await session.send_realtime_input(video=types.Blob(data=frame, mime_type="image/jpeg"))
+            sent += 1
+            if sent == 1:
+                log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", VIDEO_SOURCE, VIDEO_FPS, len(frame) // 1024)
+
     # ---------- 接收 ----------
     async def receive_loop(self, session):
         while True:
@@ -191,7 +223,7 @@ class VoiceChat:
         client = make_client()
         from location import get_location
         loc = await asyncio.to_thread(get_location)
-        prompt = SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "")
+        prompt = SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "") + (VISION_PROMPT if VIDEO_SOURCE != "off" else "")
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             tools=[{"google_search": {}}],  # grounding：天气、新闻等实时信息走 Google 搜索
@@ -214,7 +246,7 @@ class VoiceChat:
             ),
         )
         model = model_name()
-        log.info("voice=%s lang=%s half_duplex=%s speaker=%s mic=%s", VOICE, LANG, HALF_DUPLEX, SPEAKER, MIC_SOURCE)
+        log.info("voice=%s lang=%s half_duplex=%s speaker=%s mic=%s video=%s", VOICE, LANG, HALF_DUPLEX, SPEAKER, MIC_SOURCE, VIDEO_SOURCE)
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             mic = None
@@ -222,6 +254,10 @@ class VoiceChat:
                 asyncio.create_task(self.receive_loop(session)),
                 asyncio.create_task(self.speaker_loop()),
             ]
+            cam = self._make_camera()
+            if cam:
+                cam.start()
+                tasks.append(asyncio.create_task(self.video_loop(session, cam)))
             if MIC_SOURCE == "robot_asr":
                 tasks.append(asyncio.create_task(self.robot_asr_loop(session)))
             else:
@@ -238,6 +274,8 @@ class VoiceChat:
                     t.cancel()
                 if mic:
                     mic.stop(); mic.close()
+                if cam:
+                    cam.stop()
                 if self.r1_asr:
                     self.r1_asr.stop()
 
