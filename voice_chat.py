@@ -51,6 +51,7 @@ SYSTEM_PROMPT = (
     "You are the voice of a Unitree R1 humanoid robot. "
     "Reply in Mandarin Chinese (普通话) by default; switch to English only if the user speaks English. "
     "Keep answers short — one or two sentences — because you are talking out loud. "
+    "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check. "
     "You cannot move yet; if asked to move, say that motion control is not connected."
 )
 
@@ -175,6 +176,11 @@ class VoiceChat:
                     for p in sc.model_turn.parts:
                         if p.inline_data and p.inline_data.data:
                             self.spk_q.put_nowait(p.inline_data.data)
+                gm = getattr(sc, "grounding_metadata", None)
+                if gm and gm.grounding_chunks:
+                    srcs = [c.web.title for c in gm.grounding_chunks if c.web and c.web.title]
+                    if srcs:
+                        print(f"\n🔎 来源: {', '.join(dict.fromkeys(srcs))}", flush=True)
                 if sc.turn_complete:
                     print(flush=True)
                     if SPEAKER == "r1" and getattr(self, "r1_speaker", None):
@@ -185,6 +191,7 @@ class VoiceChat:
         client = make_client()
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
+            tools=[{"google_search": {}}],  # grounding：天气、新闻等实时信息走 Google 搜索
             system_instruction=types.Content(parts=[types.Part(text=SYSTEM_PROMPT)]),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
