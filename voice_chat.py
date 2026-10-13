@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 
 import numpy as np
 import sounddevice as sd
@@ -48,11 +49,13 @@ ACTIONS = os.getenv("ACTIONS", "1") == "1"       # 1 = 允许安全动作(挥手
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
 VOICE = os.getenv("VOICE", "Zephyr")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
-LANG = os.getenv("LANG_CODE", "cmn-CN")      # 普通话；英文用 en-US
+LANG = os.getenv("LANG_CODE", "").strip()    # 留空 = 自动按用户语言；强制普通话 cmn-CN / 英文 en-US
 
 SYSTEM_PROMPT = (
     "You are the voice of a Unitree R1 humanoid robot. "
-    "Reply in Mandarin Chinese (普通话) by default; switch to English only if the user speaks English. "
+    "LANGUAGE RULE: always answer in the same language as the user's most recent message — "
+    "Chinese in, 普通话 out; English in, English out. Decide per message, never carry over the previous language, never mix. "
+    "If a message is tagged with [lang=en] or [lang=zh], that tag is authoritative. "
     "Keep answers short — one or two sentences — because you are talking out loud. "
     "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check. "
     "You cannot walk or move around; if asked to walk, say locomotion is not enabled yet."
@@ -68,6 +71,20 @@ VISION_PROMPT = (
     "When the user asks what you see, who is there, or about objects/text in front of you, "
     "answer from the latest frame. Do not describe the camera unprompted."
 )
+
+
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+
+def _asr_lang(r) -> str:
+    """宇树 ASR 结果 -> 'zh' / 'en'。优先 language 字段(<|zh|>/<|en|>)，否则看汉字占比。"""
+    tag = (getattr(r, "language", "") or "").lower()
+    if "en" in tag:
+        return "en"
+    if "zh" in tag:
+        return "zh"
+    text = r.text or ""
+    han = len(_HAN_RE.findall(text))
+    return "zh" if han >= max(1, len(text) * 0.3) else "en"
 
 
 class VoiceChat:
@@ -124,9 +141,10 @@ class VoiceChat:
                 self.spk_q.put_nowait(None)
                 self.speaking_until = 0.0
                 self.audio_end = 0.0
-            print(f"\n🎤 你(机器人ASR, conf={r.confidence:.2f}, angle={r.angle:.0f}°): {r.text}", flush=True)
+            lang = _asr_lang(r)
+            print(f"\n🎤 你(机器人ASR, conf={r.confidence:.2f}, angle={r.angle:.0f}°, lang={lang}): {r.text}", flush=True)
             await session.send_client_content(
-                turns=types.Content(role="user", parts=[types.Part(text=r.text)]),
+                turns=types.Content(role="user", parts=[types.Part(text=f"[lang={lang}] {r.text}")]),
                 turn_complete=True,
             )
 
@@ -272,7 +290,7 @@ class VoiceChat:
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             speech_config=types.SpeechConfig(
-                language_code=LANG,
+                language_code=LANG or None,
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
                 ),
@@ -288,7 +306,7 @@ class VoiceChat:
         )
         model = model_name()
         log.info("voice=%s lang=%s half_duplex=%s speaker=%s mic=%s video=%s actions=%s robot_mode=%s",
-                 VOICE, LANG, HALF_DUPLEX, SPEAKER, MIC_SOURCE, VIDEO_SOURCE, ACTIONS, os.getenv("ROBOT_MODE", "sim"))
+                 VOICE, LANG or "auto", HALF_DUPLEX, SPEAKER, MIC_SOURCE, VIDEO_SOURCE, ACTIONS, os.getenv("ROBOT_MODE", "sim"))
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             mic = None

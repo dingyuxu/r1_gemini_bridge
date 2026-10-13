@@ -182,15 +182,38 @@ class UnitreeBackend(RobotBackend):
     def stop(self):
         self.loco.StopMove()
 
+    # ---- 状态 ----
+    RUN_FSM = 811  # 运控模式；WaveHand/ShakeHand/Move 只有在此模式下才会真正执行
+
+    def fsm_id(self) -> int | None:
+        import json
+        from unitree_sdk2py.r1.loco.r1_loco_api import ROBOT_API_ID_LOCO_GET_FSM_ID
+        code, data = self.loco._Call(ROBOT_API_ID_LOCO_GET_FSM_ID, "{}")
+        return json.loads(data).get("data") if code == 0 and data else None
+
+    def require_run_mode(self) -> None:
+        f = self.fsm_id()
+        if f != self.RUN_FSM:
+            raise RuntimeError(f"robot not in locomotion mode (fsm={f}, need {self.RUN_FSM}); "
+                               "run: damp(1) -> stance(4) -> start(811) first")
+
+    @staticmethod
+    def _check(code, what: str) -> None:
+        if code not in (0, None):
+            raise RuntimeError(f"{what} failed, code={code}")
+
     def wave_hand(self, turn_around=False):
-        self.loco.WaveHand(turn_around)
+        self.require_run_mode()
+        # SDK 的 WaveHand() 不返回码，直接调 SetTaskId(0/1) 才能拿到固件返回值
+        self._check(self.loco.SetTaskId(1 if turn_around else 0), "WaveHand")
         time.sleep(3)
 
     def shake_hand(self):
         # 官方示例：ShakeHand 需要调两次（伸手 -> 收回），中间停 3 秒
-        self.loco.ShakeHand()
+        self.require_run_mode()
+        self._check(self.loco.ShakeHand(), "ShakeHand")
         time.sleep(3)
-        self.loco.ShakeHand()
+        self._check(self.loco.ShakeHand(), "ShakeHand(retract)")
 
     def stand_up(self):
         # Stance = 平衡站立。进入运控(811)需要人工确认安全，不交给模型
