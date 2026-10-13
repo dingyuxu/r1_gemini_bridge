@@ -189,10 +189,13 @@ class VoiceChat:
     # ---------- 主流程 ----------
     async def run(self):
         client = make_client()
+        from location import get_location
+        loc = await asyncio.to_thread(get_location)
+        prompt = SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "")
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             tools=[{"google_search": {}}],  # grounding：天气、新闻等实时信息走 Google 搜索
-            system_instruction=types.Content(parts=[types.Part(text=SYSTEM_PROMPT)]),
+            system_instruction=types.Content(parts=[types.Part(text=prompt)]),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             speech_config=types.SpeechConfig(

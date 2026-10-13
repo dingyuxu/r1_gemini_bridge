@@ -6,3 +6,5 @@ python-dotenv>=1.0
 # 机器人 SDK（Mac 上可先不装，程序会自动进入 SIM 仿真模式）
 # unitree_sdk2py 需从源码安装：
 #   git clone https://github.com/unitreerobotics/unitree_sdk2_python && cd unitree_sdk2_python && pip install -e .
+# 可选：macOS Wi-Fi 定位（location.py），Jetson 上不装
+# pyobjc-framework-CoreLocation
