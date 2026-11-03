@@ -1,12 +1,16 @@
 """
 Stage 1：纯语音对话（不挂任何机器人工具）。
 
-    MIC_SOURCE=mac        Mac 麦克风(音频流) ──► Gemini Live ──► Gemini 语音 ──► 扬声器
-    MIC_SOURCE=robot_asr  R1 麦克风 → 宇树 ASR → rt/audio_msg(文字) ──► Gemini Live ──► Gemini 语音 ──► 扬声器
-    SPEAKER=mac|r1        扬声器在 Mac 还是机器人
+    DEVICE=mac   Mac 麦克风(音频流) ──► Gemini Live ──► Gemini 语音 ──► Mac 扬声器；Mac 摄像头
+    DEVICE=r1    R1 麦克风 → 宇树 ASR → rt/audio_msg(文字) ──► Gemini Live ──► Gemini 语音 ──► R1 扬声器；R1 前置相机
 
-用法:  .venv/bin/python voice_chat.py
+用法:  .venv/bin/python voice_chat.py mac      # 本机测试，不连机器人
+       .venv/bin/python voice_chat.py r1       # 连真机（需要 ROBOT_IFACE）
+       .venv/bin/python voice_chat.py          # 不带参数 = 读 .env 的 DEVICE
        说话即可。Ctrl-C 退出。
+
+高级：MIC_SOURCE / SPEAKER / VIDEO_SOURCE 环境变量可在 DEVICE 预设之上单独覆盖某一路，
+      例如  SPEAKER=mac .venv/bin/python voice_chat.py r1   = 机器人麦克风+相机，但声音从 Mac 出。
 
 验证点:
   1. 能听懂中文/英文
@@ -19,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 
 import numpy as np
 import sounddevice as sd
@@ -35,14 +40,26 @@ IN_RATE = 16000    # 发给 Gemini 的采样率
 OUT_RATE = 24000   # Gemini 返回语音的采样率
 CHUNK_MS = 50
 
+# ---- 设备选择 ----
+# 命令行参数 > DEVICE 环境变量 > 默认 mac。预设同时决定麦克风/扬声器/摄像头三路，
+# 单独的 MIC_SOURCE / SPEAKER / VIDEO_SOURCE 环境变量如果显式设置了，会覆盖预设里对应的那一路。
+_DEVICE_PRESETS = {
+    "mac": {"mic": "mac", "speaker": "mac", "video": "mac"},
+    "r1":  {"mic": "robot_asr", "speaker": "r1", "video": "r1"},
+}
+DEVICE = (sys.argv[1] if len(sys.argv) > 1 else os.getenv("DEVICE", "mac")).lower()
+if DEVICE not in _DEVICE_PRESETS:
+    raise SystemExit(f"用法: voice_chat.py [mac|r1]   （收到 {DEVICE!r}）")
+_preset = _DEVICE_PRESETS[DEVICE]
+MIC_SOURCE = os.getenv("MIC_SOURCE") or _preset["mic"]        # mac = Mac 麦克风音频 / robot_asr = 机器人内置 ASR 文字
+SPEAKER = os.getenv("SPEAKER") or _preset["speaker"]          # mac = 本机扬声器 / r1 = 机器人扬声器
+VIDEO_SOURCE = os.getenv("VIDEO_SOURCE") or _preset["video"]  # off / mac = Mac 摄像头 / r1 = 机器人前置相机
+
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
 HALF_DUPLEX = os.getenv("HALF_DUPLEX", "1") == "1"
 # 播完后再静音这么久，等余音消失。R1 扬声器走网络推流有缓冲延迟，要留更久
-TAIL_MS = int(os.getenv("TAIL_MS", "1500" if os.getenv("SPEAKER", "mac") == "r1" else "400"))
-SPEAKER = os.getenv("SPEAKER", "mac")        # mac = 本机扬声器 / r1 = 机器人扬声器
-MIC_SOURCE = os.getenv("MIC_SOURCE", "mac")  # mac = Mac 麦克风音频 / robot_asr = 机器人内置 ASR 文字
-VIDEO_SOURCE = os.getenv("VIDEO_SOURCE", "off")  # off / mac = Mac 摄像头 / r1 = 机器人前置相机
+TAIL_MS = int(os.getenv("TAIL_MS", "1500" if SPEAKER == "r1" else "400"))
 VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 fps 足够看懂场景，省带宽
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
