@@ -1,21 +1,25 @@
-"""检测 R1 是否通过 DDS 广播麦克风音频 (rt/audio_msg)，并顺便列出所有在线话题。
-用法: .venv/bin/python check_r1_mic.py [监听秒数]
+"""检查 R1 麦克风链路：订阅内置 ASR 结果话题 (rt/audio_msg, std_msgs String JSON)，并列出所有在线 DDS 话题。
+用法: .venv/bin/python check_r1_mic.py [监听秒数，默认 10]
+对着机器人说几句话，应该看到识别出的文字。
 """
-import os, sys, time
-import numpy as np
+import json
+import os
+import sys
+import time
+
 from dotenv import load_dotenv
 
 load_dotenv(".env")
 IFACE = os.getenv("ROBOT_IFACE", "en7")
 TOPIC = os.getenv("R1_MIC_TOPIC", "rt/audio_msg")
-SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 4.0
+SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 10.0
 
-from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
-from unitree_sdk2py.idl.unitree_go.msg.dds_ import AudioData_
+from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber  # noqa: E402
+from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_  # noqa: E402
 
 ChannelFactoryInitialize(0, IFACE)
 
-# 1) 列出 DDS 上所有发布者话题（看看有没有音频相关的）
+# 1) 列出 DDS 上所有发布者话题（确认机器人在线、voice/videohub 服务是否存在）
 try:
     from cyclonedds.domain import DomainParticipant
     from cyclonedds.builtin import BuiltinDataReader, BuiltinTopicDcpsPublication
@@ -25,35 +29,38 @@ try:
     topics = sorted({s.topic_name for s in rd.take(N=500)})
     print(f"[DDS] 在线发布话题 {len(topics)} 个:")
     for t in topics:
-        mark = "  <== 音频?" if any(k in t.lower() for k in ("audio", "mic", "voice", "sound")) else ""
+        mark = "  <== 音频/ASR" if any(k in t.lower() for k in ("audio", "mic", "voice", "sound")) else ""
         print("   ", t, mark)
+    if not topics:
+        print("   (空) —— 网卡名不对或机器人不在线？检查 ROBOT_IFACE 和 ping")
 except Exception as e:
     print("[DDS] 话题枚举失败:", e)
 
-# 2) 订阅 rt/audio_msg 统计
-stats = {"n": 0, "bytes": 0, "first": None, "last": None, "rms": []}
+# 2) 订阅 ASR 文字
+stats = {"n": 0, "last_index": -1}
 
-def cb(msg: AudioData_):
-    now = time.monotonic()
+
+def cb(msg: String_):
+    try:
+        d = json.loads(msg.data)
+    except Exception:
+        print(f"  (非 JSON) {msg.data[:80]!r}")
+        return
+    idx = d.get("index", -1)
+    if idx == stats["last_index"]:
+        return
+    stats["last_index"] = idx
     stats["n"] += 1
-    stats["bytes"] += len(msg.data)
-    stats["first"] = stats["first"] or now
-    stats["last"] = now
-    if stats["n"] <= 3:
-        print(f"  frame#{stats['n']} time_frame={msg.time_frame} bytes={len(msg.data)}")
-    if len(msg.data) >= 2:
-        x = np.frombuffer(bytes(msg.data), dtype=np.int16).astype(np.float32)
-        stats["rms"].append(float(np.sqrt(np.mean(x * x))))
+    print(f"  🎤 #{idx} text={d.get('text')!r} conf={d.get('confidence')} lang={d.get('language')} angle={d.get('angle')}")
+
 
 print(f"\n[MIC] 订阅 {TOPIC}，监听 {SECS:.0f}s，请对着机器人说话 ...")
-sub = ChannelSubscriber(TOPIC, AudioData_)
-sub.Init(cb, 50)
+sub = ChannelSubscriber(TOPIC, String_)
+sub.Init(cb, 10)
 time.sleep(SECS)
+sub.Close()
 
 if stats["n"] == 0:
-    print("❌ 没有收到任何音频帧。R1 可能没有广播麦克风数据，或话题名不同（看上面的话题列表）。")
+    print("❌ 没有收到任何 ASR 结果。请确认：机器人 voice 服务已启动、离麦克风足够近、ROBOT_IFACE 正确。")
 else:
-    dur = max(stats["last"] - stats["first"], 1e-3)
-    bps = stats["bytes"] / dur
-    print(f"✅ 收到 {stats['n']} 帧, {stats['bytes']} 字节, {stats['n']/dur:.1f} 帧/s, {bps:.0f} B/s")
-    print(f"   推算采样率: 16-bit 单声道≈{bps/2:.0f} Hz | RMS 范围 {min(stats['rms']):.0f}~{max(stats['rms']):.0f}（说话时应明显变大）")
+    print(f"✅ 收到 {stats['n']} 条识别结果，麦克风链路正常。")
