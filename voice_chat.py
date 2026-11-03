@@ -36,17 +36,12 @@ OUT_RATE = 24000   # Gemini 返回语音的采样率
 CHUNK_MS = 50
 
 # ---- 设备选择（唯一开关：.env 里的 DEVICE）----
-# 同时决定麦克风 / 扬声器 / 摄像头三路走 Mac 还是 R1。
-_DEVICE_PRESETS = {
-    "mac": {"mic": "mac", "speaker": "mac", "video": "mac"},
-    "r1":  {"mic": "robot_asr", "speaker": "r1", "video": "r1"},
-}
+#   mac : Mac 麦克风(音频流) + Mac 扬声器 + Mac 摄像头
+#   r1  : R1 麦克风(固件 ASR 文字) + R1 扬声器 + R1 前置相机
 DEVICE = os.getenv("DEVICE", "mac").lower()
-if DEVICE not in _DEVICE_PRESETS:
+if DEVICE not in ("mac", "r1"):
     raise SystemExit(f".env 里 DEVICE 只能是 mac 或 r1（当前 {DEVICE!r}）")
-MIC_SOURCE = _DEVICE_PRESETS[DEVICE]["mic"]        # mac = Mac 麦克风音频 / robot_asr = 机器人内置 ASR 文字
-SPEAKER = _DEVICE_PRESETS[DEVICE]["speaker"]       # mac = 本机扬声器 / r1 = 机器人扬声器
-VIDEO_SOURCE = _DEVICE_PRESETS[DEVICE]["video"]    # mac = Mac 摄像头 / r1 = 机器人前置相机
+ON_R1 = DEVICE == "r1"
 # DEVICE=mac 时用 Mac 上的哪个硬件。None/0 = 系统默认；多个麦克风/摄像头时改这里
 # （麦克风索引用 `python -m sounddevice` 查看；扬声器固定用系统默认输出）
 MAC_MIC_INDEX: int | None = None
@@ -56,7 +51,7 @@ MAC_CAMERA: int | str = 0
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
 HALF_DUPLEX = os.getenv("HALF_DUPLEX", "1") == "1"
 # 播完后再静音这么久，等余音消失。R1 扬声器走网络推流有缓冲延迟，要留更久
-TAIL_MS = int(os.getenv("TAIL_MS", "1500" if SPEAKER == "r1" else "400"))
+TAIL_MS = int(os.getenv("TAIL_MS", "1500" if ON_R1 else "400"))
 VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 fps 足够看懂场景，省带宽
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
@@ -145,7 +140,7 @@ class VoiceChat:
         self.speaking_until = self.audio_end + TAIL_MS / 1000
 
     async def speaker_loop(self):
-        if SPEAKER == "r1":
+        if ON_R1:
             await self._speaker_loop_r1()
         else:
             await self._speaker_loop_mac()
@@ -177,13 +172,11 @@ class VoiceChat:
 
     # ---------- 视频 ----------
     def _make_camera(self):
-        if VIDEO_SOURCE == "r1":
+        if ON_R1:
             from r1_video import R1Camera
             return R1Camera(ROBOT_IFACE, fps=max(VIDEO_FPS, 1.0))
-        if VIDEO_SOURCE == "mac":
-            from sensors import Camera
-            return Camera(MAC_CAMERA)
-        return None
+        from sensors import Camera
+        return Camera(MAC_CAMERA)
 
     async def video_loop(self, session, cam):
         """按 VIDEO_FPS 把最新一帧 JPEG 推给 Gemini；没有新帧就不发。"""
@@ -198,7 +191,7 @@ class VoiceChat:
             await session.send_realtime_input(video=types.Blob(data=frame, mime_type="image/jpeg"))
             sent += 1
             if sent == 1:
-                log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", VIDEO_SOURCE, VIDEO_FPS, len(frame) // 1024)
+                log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", DEVICE, VIDEO_FPS, len(frame) // 1024)
 
     # ---------- 接收 ----------
     async def receive_loop(self, session):
@@ -228,7 +221,7 @@ class VoiceChat:
                         print(f"\n🔎 来源: {', '.join(dict.fromkeys(srcs))}", flush=True)
                 if sc.turn_complete:
                     print(flush=True)
-                    if SPEAKER == "r1" and getattr(self, "r1_speaker", None):
+                    if ON_R1 and self.r1_speaker:
                         await asyncio.to_thread(self.r1_speaker.flush)
 
     # ---------- 主流程 ----------
@@ -236,7 +229,7 @@ class VoiceChat:
         client = make_client()
         from location import get_location
         loc = await asyncio.to_thread(get_location)
-        prompt = SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "") + (VISION_PROMPT if VIDEO_SOURCE != "off" else "")
+        prompt = SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "") + VISION_PROMPT
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             tools=[{"google_search": {}}],  # grounding：天气、新闻等实时信息走 Google 搜索
@@ -259,7 +252,7 @@ class VoiceChat:
             ),
         )
         model = model_name()
-        log.info("voice=%s lang=%s half_duplex=%s speaker=%s mic=%s video=%s", VOICE, LANG, HALF_DUPLEX, SPEAKER, MIC_SOURCE, VIDEO_SOURCE)
+        log.info("device=%s voice=%s lang=%s half_duplex=%s", DEVICE, VOICE, LANG, HALF_DUPLEX)
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             mic = None
@@ -271,7 +264,7 @@ class VoiceChat:
             if cam:
                 cam.start()
                 tasks.append(asyncio.create_task(self.video_loop(session, cam)))
-            if MIC_SOURCE == "robot_asr":
+            if ON_R1:
                 tasks.append(asyncio.create_task(self.robot_asr_loop(session)))
             else:
                 mic = sd.InputStream(samplerate=IN_RATE, channels=1, dtype="float32",
