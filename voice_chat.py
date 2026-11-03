@@ -41,7 +41,6 @@ CHUNK_MS = 50
 DEVICE = os.getenv("DEVICE", "mac").lower()
 if DEVICE not in ("mac", "r1"):
     raise SystemExit(f".env 里 DEVICE 只能是 mac 或 r1（当前 {DEVICE!r}）")
-ON_R1 = DEVICE == "r1"
 # DEVICE=mac 时用 Mac 上的哪个硬件。None/0 = 系统默认；多个麦克风/摄像头时改这里
 # （麦克风索引用 `python -m sounddevice` 查看；扬声器固定用系统默认输出）
 MAC_MIC_INDEX: int | None = None
@@ -51,7 +50,7 @@ MAC_CAMERA: int | str = 0
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
 HALF_DUPLEX = os.getenv("HALF_DUPLEX", "1") == "1"
 # 播完后再静音这么久，等余音消失。R1 扬声器走网络推流有缓冲延迟，要留更久
-TAIL_MS = int(os.getenv("TAIL_MS", "1500" if ON_R1 else "400"))
+TAIL_MS = int(os.getenv("TAIL_MS", "1500" if DEVICE == "r1" else "400"))
 VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 fps 足够看懂场景，省带宽
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
@@ -140,7 +139,7 @@ class VoiceChat:
         self.speaking_until = self.audio_end + TAIL_MS / 1000
 
     async def speaker_loop(self):
-        if ON_R1:
+        if DEVICE == "r1":
             await self._speaker_loop_r1()
         else:
             await self._speaker_loop_mac()
@@ -172,7 +171,7 @@ class VoiceChat:
 
     # ---------- 视频 ----------
     def _make_camera(self):
-        if ON_R1:
+        if DEVICE == "r1":
             from r1_video import R1Camera
             return R1Camera(ROBOT_IFACE, fps=max(VIDEO_FPS, 1.0))
         from sensors import Camera
@@ -221,7 +220,7 @@ class VoiceChat:
                         print(f"\n🔎 来源: {', '.join(dict.fromkeys(srcs))}", flush=True)
                 if sc.turn_complete:
                     print(flush=True)
-                    if ON_R1 and self.r1_speaker:
+                    if DEVICE == "r1" and self.r1_speaker:
                         await asyncio.to_thread(self.r1_speaker.flush)
 
     # ---------- 主流程 ----------
@@ -264,7 +263,7 @@ class VoiceChat:
             if cam:
                 cam.start()
                 tasks.append(asyncio.create_task(self.video_loop(session, cam)))
-            if ON_R1:
+            if DEVICE == "r1":
                 tasks.append(asyncio.create_task(self.robot_asr_loop(session)))
             else:
                 mic = sd.InputStream(samplerate=IN_RATE, channels=1, dtype="float32",
