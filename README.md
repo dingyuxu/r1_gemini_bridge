@@ -34,18 +34,17 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 
 ## 2. 选择设备：Mac 还是 R1
 
-启动时用一个参数选择麦克风/扬声器/摄像头整体走哪边：
+只改 `.env` 里的一项，麦克风 / 扬声器 / 摄像头三路一起切换：
+
+| `.env` | 效果 |
+|---|---|
+| `DEVICE=mac` | Mac 麦克风 + 扬声器 + 摄像头（本地测试，不连机器人，建议戴耳机） |
+| `DEVICE=r1` | R1 麦克风(ASR) + 扬声器 + 前置相机（需要网线 + `ROBOT_IFACE`） |
+
+然后启动：
 
 ```bash
-.venv/bin/python voice_chat.py mac   # Mac 麦克风 + 扬声器 + 摄像头（本地测试，不连机器人，建议戴耳机）
-.venv/bin/python voice_chat.py r1    # R1 麦克风(ASR) + 扬声器 + 前置相机（需要网线 + ROBOT_IFACE）
-.venv/bin/python voice_chat.py       # 不带参数 = 读 .env 里的 DEVICE
-```
-
-需要混搭时用环境变量单独覆盖某一路，例如机器人听和看、但声音从 Mac 出：
-
-```bash
-SPEAKER=mac .venv/bin/python voice_chat.py r1
+.venv/bin/python voice_chat.py
 ```
 
 ## 3. 连真机 R1
@@ -53,7 +52,7 @@ SPEAKER=mac .venv/bin/python voice_chat.py r1
 1. 网线连接 R1（或同一 Wi‑Fi），确认能 `ping 192.168.123.161`（以实际 IP 为准）
 2. `.env` 改成 `ROBOT_IFACE=en7`（用 `ifconfig` 找到连 R1 的网卡）
 3. 先用 `.venv/bin/python check_r1_mic.py` 确认能收到机器人 ASR 文字
-4. `.venv/bin/python voice_chat.py r1`，对着机器人说话
+4. `.env` 设 `DEVICE=r1`，运行 `.venv/bin/python voice_chat.py`，对着机器人说话
 
 ## 文件说明
 
