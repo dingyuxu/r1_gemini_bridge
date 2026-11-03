@@ -1,4 +1,4 @@
-"""快速检查：API Key 是否有效、能否访问 ER 2 模型。"""
+"""快速检查：Gemini 后端（Vertex / API Key）能否正常调用。"""
 import os
 from dotenv import load_dotenv
 from gemini_client import make_client, model_name
