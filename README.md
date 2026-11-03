@@ -63,7 +63,7 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `r1_asr.py` | 订阅 R1 内置 ASR 文字（DDS `rt/audio_msg`） |
 | `r1_audio.py` | Gemini 24 kHz 语音 → 16 kHz → R1 扬声器 `PlayStream` |
 | `r1_video.py` | R1 前置相机抓帧（videohub `GetImageSample`） |
-| `sensors.py` | Mac 麦克风 / 摄像头采集（`*_SOURCE=mac` 时使用） |
+| `sensors.py` | Mac 摄像头采集（`DEVICE=mac` 时使用） |
 | `location.py` | 把机器人所在位置注入 system prompt |
 | `check_api.py` | Gemini 连通性检查 |
 | `check_r1_mic.py` | 单独验证 R1 ASR 话题 |

@@ -47,6 +47,10 @@ if DEVICE not in _DEVICE_PRESETS:
 MIC_SOURCE = _DEVICE_PRESETS[DEVICE]["mic"]        # mac = Mac 麦克风音频 / robot_asr = 机器人内置 ASR 文字
 SPEAKER = _DEVICE_PRESETS[DEVICE]["speaker"]       # mac = 本机扬声器 / r1 = 机器人扬声器
 VIDEO_SOURCE = _DEVICE_PRESETS[DEVICE]["video"]    # mac = Mac 摄像头 / r1 = 机器人前置相机
+# DEVICE=mac 时用 Mac 上的哪个硬件。None/0 = 系统默认；多个麦克风/摄像头时改这里
+# （麦克风索引用 `python -m sounddevice` 查看；扬声器固定用系统默认输出）
+MAC_MIC_INDEX: int | None = None
+MAC_CAMERA: int | str = 0
 
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
@@ -78,7 +82,6 @@ class VoiceChat:
         self.loop = asyncio.get_running_loop()
         self.mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
         self.spk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self.mic_device = int(os.getenv("MIC_DEVICE")) if os.getenv("MIC_DEVICE") else None
         self.speaking_until = 0.0   # 单调时钟：在此之前认为 Gemini 正在说话
         self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
         self.r1_speaker = None
@@ -179,7 +182,7 @@ class VoiceChat:
             return R1Camera(ROBOT_IFACE, fps=max(VIDEO_FPS, 1.0))
         if VIDEO_SOURCE == "mac":
             from sensors import Camera
-            return Camera(os.getenv("CAMERA_SOURCE", "0"))
+            return Camera(MAC_CAMERA)
         return None
 
     async def video_loop(self, session, cam):
@@ -273,7 +276,7 @@ class VoiceChat:
             else:
                 mic = sd.InputStream(samplerate=IN_RATE, channels=1, dtype="float32",
                                      blocksize=IN_RATE * CHUNK_MS // 1000,
-                                     device=self.mic_device, callback=self._mic_cb)
+                                     device=MAC_MIC_INDEX, callback=self._mic_cb)
                 mic.start()
                 tasks.append(asyncio.create_task(self.mic_loop(session)))
             log.info("✅ 已连接。开始说话吧（Ctrl-C 退出）")
