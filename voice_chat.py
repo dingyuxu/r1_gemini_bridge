@@ -20,20 +20,18 @@ import asyncio
 import logging
 import os
 
-import numpy as np
 import sounddevice as sd
 from dotenv import load_dotenv
 from google.genai import types
 
 load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
+from ingestion.audio.mac import MacMicSource  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("voice")
 
-IN_RATE = 16000    # 发给 Gemini 的采样率
 OUT_RATE = 24000   # Gemini 返回语音的采样率
-CHUNK_MS = 50
 
 # ---- 设备选择（唯一开关：.env 里的 DEVICE）----
 #   mac : Mac 麦克风(音频流) + Mac 扬声器 + Mac 摄像头
@@ -41,9 +39,7 @@ CHUNK_MS = 50
 DEVICE = os.getenv("DEVICE", "mac").lower()
 if DEVICE not in ("mac", "r1"):
     raise SystemExit(f".env 里 DEVICE 只能是 mac 或 r1（当前 {DEVICE!r}）")
-# DEVICE=mac 时用 Mac 上的哪个硬件。None/0 = 系统默认；多个麦克风/摄像头时改这里
-# （麦克风索引用 `python -m sounddevice` 查看；扬声器固定用系统默认输出）
-MAC_MIC_INDEX: int | None = None
+# DEVICE=mac 时用 Mac 上的哪个摄像头。0 = 系统默认。（麦克风见 ingestion/audio/mac/config.py；扬声器固定用系统默认输出）
 MAC_CAMERA: int | str = 0
 
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
@@ -59,7 +55,7 @@ LANG = os.getenv("LANG_CODE", "cmn-CN")      # 普通话；英文用 en-US
 
 SYSTEM_PROMPT = (
     "You are the voice of a Unitree R1 humanoid robot. "
-    "Reply in Mandarin Chinese (普通话) by default; switch to English only if the user speaks English. "
+    "Reply in the language you receive "
     "Keep answers short — one or two sentences — because you are talking out loud. "
     "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check. "
     "You cannot move yet; if asked to move, say that motion control is not connected."
@@ -74,25 +70,18 @@ VISION_PROMPT = (
 class VoiceChat:
     def __init__(self):
         self.loop = asyncio.get_running_loop()
-        self.mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
         self.spk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.speaking_until = 0.0   # 单调时钟：在此之前认为 Gemini 正在说话
         self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
         self.r1_speaker = None
         self.r1_asr = None
+        self.mac_mic: MacMicSource | None = None
 
     # ---------- 麦克风 ----------
-    def _mic_cb(self, indata, frames, t, status):
-        pcm = (indata[:, 0] * 32767).astype(np.int16).tobytes()
-        try:
-            self.loop.call_soon_threadsafe(self.mic_q.put_nowait, pcm)
-        except asyncio.QueueFull:
-            pass
-
-    async def mic_loop(self, session):
+    async def mic_loop(self, session, mic: MacMicSource):
+        """Mac 麦克风 PCM 流 -> 半双工处理 -> Gemini 实时音频输入。"""
         muted = False
-        while True:
-            chunk = await self.mic_q.get()
+        async for chunk in mic.chunks():
             now_muted = HALF_DUPLEX and self.loop.time() < self.speaking_until
             if now_muted != muted:
                 muted = now_muted
@@ -101,7 +90,7 @@ class VoiceChat:
                 # 发静音帧而不是直接丢弃：保持音频流连续，服务端 VAD 不会因断流而漏掉你开口的前几百毫秒
                 chunk = b"\x00" * len(chunk)
             await session.send_realtime_input(
-                audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
+                audio=types.Blob(data=chunk, mime_type=mic.mime_type)
             )
 
     async def robot_asr_loop(self, session):
@@ -254,7 +243,6 @@ class VoiceChat:
         log.info("device=%s voice=%s lang=%s half_duplex=%s", DEVICE, VOICE, LANG, HALF_DUPLEX)
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
-            mic = None
             tasks = [
                 asyncio.create_task(self.receive_loop(session)),
                 asyncio.create_task(self.speaker_loop()),
@@ -266,19 +254,17 @@ class VoiceChat:
             if DEVICE == "r1":
                 tasks.append(asyncio.create_task(self.robot_asr_loop(session)))
             else:
-                mic = sd.InputStream(samplerate=IN_RATE, channels=1, dtype="float32",
-                                     blocksize=IN_RATE * CHUNK_MS // 1000,
-                                     device=MAC_MIC_INDEX, callback=self._mic_cb)
-                mic.start()
-                tasks.append(asyncio.create_task(self.mic_loop(session)))
+                self.mac_mic = MacMicSource(self.loop)
+                self.mac_mic.start()
+                tasks.append(asyncio.create_task(self.mic_loop(session, self.mac_mic)))
             log.info("✅ 已连接。开始说话吧（Ctrl-C 退出）")
             try:
                 await asyncio.gather(*tasks)
             finally:
                 for t in tasks:
                     t.cancel()
-                if mic:
-                    mic.stop(); mic.close()
+                if self.mac_mic:
+                    self.mac_mic.stop()
                 if cam:
                     cam.stop()
                 if self.r1_asr:

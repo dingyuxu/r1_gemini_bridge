@@ -58,7 +58,8 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 
 | 文件 | 作用 |
 |---|---|
-| `voice_chat.py` | 入口：Live API 会话、麦克风/ASR 输入、扬声器输出、视频流 |
+| `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工 |
+| `ingestion/audio/mac/` | Mac 麦克风采集：`config.py` 采样参数，`source.py` `MacMicSource`（PortAudio 回调 → asyncio 队列） |
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
 | `r1_asr.py` | 订阅 R1 内置 ASR 文字（DDS `rt/audio_msg`） |
 | `r1_audio.py` | Gemini 24 kHz 语音 → 16 kHz → R1 扬声器 `PlayStream` |
