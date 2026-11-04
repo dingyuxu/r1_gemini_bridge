@@ -20,13 +20,14 @@ import asyncio
 import logging
 import os
 
-import sounddevice as sd
 from dotenv import load_dotenv
 from google.genai import types
 
 load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
 from ingestion.audio.mac import MacMicSource, pump_to_gemini  # noqa: E402
+from LLMOutput import receive_from_gemini  # noqa: E402
+from LLMOutput.audio.mac import play_to_mac_speaker  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("voice")
@@ -120,18 +121,7 @@ class VoiceChat:
         if DEVICE == "r1":
             await self._speaker_loop_r1()
         else:
-            await self._speaker_loop_mac()
-
-    async def _speaker_loop_mac(self):
-        with sd.RawOutputStream(samplerate=OUT_RATE, channels=1, dtype="int16") as out:
-            while True:
-                data = await self.spk_q.get()
-                if data is None:  # 打断信号：清空积压
-                    while not self.spk_q.empty():
-                        self.spk_q.get_nowait()
-                    continue
-                self._mark_speaking(data)
-                await asyncio.to_thread(out.write, data)
+            await play_to_mac_speaker(self.spk_q, on_before_play=self._mark_speaking)
 
     async def _speaker_loop_r1(self):
         from r1_audio import R1Speaker
@@ -170,36 +160,16 @@ class VoiceChat:
             if sent == 1:
                 log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", DEVICE, VIDEO_FPS, len(frame) // 1024)
 
-    # ---------- 接收 ----------
-    async def receive_loop(self, session):
-        while True:
-            async for msg in session.receive():
-                sc = msg.server_content
-                if not sc:
-                    continue
-                if sc.interrupted:
-                    log.info("⏹  你打断了它")
-                    self.spk_q.put_nowait(None)
-                    self.speaking_until = 0.0
-                    self.audio_end = 0.0
-                    continue
-                if sc.input_transcription and sc.input_transcription.text:
-                    print(f"\n🎤 你: {sc.input_transcription.text}", flush=True)
-                if sc.output_transcription and sc.output_transcription.text:
-                    print(f"🤖 Gemini: {sc.output_transcription.text}", end="", flush=True)
-                if sc.model_turn and sc.model_turn.parts:
-                    for p in sc.model_turn.parts:
-                        if p.inline_data and p.inline_data.data:
-                            self.spk_q.put_nowait(p.inline_data.data)
-                gm = getattr(sc, "grounding_metadata", None)
-                if gm and gm.grounding_chunks:
-                    srcs = [c.web.title for c in gm.grounding_chunks if c.web and c.web.title]
-                    if srcs:
-                        print(f"\n🔎 来源: {', '.join(dict.fromkeys(srcs))}", flush=True)
-                if sc.turn_complete:
-                    print(flush=True)
-                    if DEVICE == "r1" and self.r1_speaker:
-                        await asyncio.to_thread(self.r1_speaker.flush)
+    # ---------- 接收回调（注入给 LLMOutput.receive_from_gemini）----------
+    def _on_interrupted(self):
+        """用户插话：立即解除半双工静音。（清空扬声器队列由接收器放 None 哨兵完成）"""
+        self.speaking_until = 0.0
+        self.audio_end = 0.0
+
+    async def _on_turn_complete(self):
+        """一轮回复结束：R1 扬声器内部攒 0.5 s 才发，把不足的尾巴推出去。"""
+        if DEVICE == "r1" and self.r1_speaker:
+            await asyncio.to_thread(self.r1_speaker.flush)
 
     # ---------- 主流程 ----------
     async def run(self):
@@ -233,7 +203,11 @@ class VoiceChat:
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             tasks = [
-                asyncio.create_task(self.receive_loop(session)),
+                asyncio.create_task(receive_from_gemini(
+                    session, self.spk_q,
+                    on_interrupted=self._on_interrupted,
+                    on_turn_complete=self._on_turn_complete,
+                )),
                 asyncio.create_task(self.speaker_loop()),
             ]
             cam = self._make_camera()
