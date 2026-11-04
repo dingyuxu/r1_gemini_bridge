@@ -26,7 +26,7 @@ from google.genai import types
 
 load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
-from ingestion.audio.mac import MacMicSource  # noqa: E402
+from ingestion.audio.mac import MacMicSource, pump_to_gemini  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("voice")
@@ -78,20 +78,9 @@ class VoiceChat:
         self.mac_mic: MacMicSource | None = None
 
     # ---------- 麦克风 ----------
-    async def mic_loop(self, session, mic: MacMicSource):
-        """Mac 麦克风 PCM 流 -> 半双工处理 -> Gemini 实时音频输入。"""
-        muted = False
-        async for chunk in mic.chunks():
-            now_muted = HALF_DUPLEX and self.loop.time() < self.speaking_until
-            if now_muted != muted:
-                muted = now_muted
-                print("\n🔇 (Gemini 在说话，麦克风已静音)" if muted else "\n🎤 (可以说话了)", flush=True)
-            if muted:
-                # 发静音帧而不是直接丢弃：保持音频流连续，服务端 VAD 不会因断流而漏掉你开口的前几百毫秒
-                chunk = b"\x00" * len(chunk)
-            await session.send_realtime_input(
-                audio=types.Blob(data=chunk, mime_type=mic.mime_type)
-            )
+    def _gemini_speaking(self) -> bool:
+        """半双工门控：Gemini 正在说话（含尾部余音）时为 True，输入侧据此静音/丢弃。"""
+        return HALF_DUPLEX and self.loop.time() < self.speaking_until
 
     async def robot_asr_loop(self, session):
         """机器人 ASR 文字 -> 作为用户轮次发给 Gemini。"""
@@ -256,7 +245,9 @@ class VoiceChat:
             else:
                 self.mac_mic = MacMicSource(self.loop)
                 self.mac_mic.start()
-                tasks.append(asyncio.create_task(self.mic_loop(session, self.mac_mic)))
+                tasks.append(asyncio.create_task(
+                    pump_to_gemini(self.mac_mic, session, is_muted=self._gemini_speaking)
+                ))
             log.info("✅ 已连接。开始说话吧（Ctrl-C 退出）")
             try:
                 await asyncio.gather(*tasks)
