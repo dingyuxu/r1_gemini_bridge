@@ -3,7 +3,7 @@ Gemini 音频块 → Mac 扬声器 的播放循环（输出侧消费者）。
 
     spk_q  ──▶  on_before_play(chunk)  ──▶  RawOutputStream.write (线程池)  ──▶  默认输出设备
 
-队列元素约定（由 LLMOutput.receive_from_gemini 生产）:
+队列元素约定（由 model_output.receive_from_gemini 生产）:
     bytes     一块 24 kHz int16 单声道 PCM
     None      打断哨兵：丢弃队列里尚未播放的积压
     TURN_END  本轮结束：Mac 声卡无应用层缓冲，无需 flush，忽略

@@ -74,9 +74,9 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `ingestion/audio/r1/dds/` | R1 麦克风固件 ASR 文字：`config.py` 话题/噪音阈值，`source.py` `R1AsrSource`（订阅 DDS `rt/audio_msg` → 去重/过滤 → asyncio 队列），`pump.py` `pump_to_gemini`（半双工门控 → `send_client_content`） |
 | `ingestion/camera/mac/` | Mac 摄像头采集：`config.py` 设备/尺寸/质量，`source.py` `MacCameraSource`（后台线程抓帧 → 最新一帧 JPEG） |
 | `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
-| `LLMOutput/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列 |
-| `LLMOutput/audio/mac/` | Mac 扬声器播放循环 |
-| `LLMOutput/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
+| `model_output/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列 |
+| `model_output/audio/mac/` | Mac 扬声器播放循环 |
+| `model_output/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
 | `location.py` | 把机器人所在位置注入 system prompt |
 | `check_api.py` | Gemini 连通性检查 |
 | `check_r1_mic.py` | R1 麦克风链路检查：DDS 话题列表 + 组播音频 + ASR 文字 |

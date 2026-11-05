@@ -36,9 +36,9 @@ from ingestion.audio.r1.dds import pump_to_gemini as pump_r1_asr  # noqa: E402
 from ingestion.audio.r1.pcm import R1MicSource  # noqa: E402
 from ingestion.camera.mac import MacCameraSource  # noqa: E402
 from ingestion.camera.r1 import R1CameraSource  # noqa: E402
-from LLMOutput import receive_from_gemini  # noqa: E402
-from LLMOutput.audio.mac import play_to_mac_speaker  # noqa: E402
-from LLMOutput.audio.r1 import play_to_r1_speaker  # noqa: E402
+from model_output import receive_from_gemini  # noqa: E402
+from model_output.audio.mac import play_to_mac_speaker  # noqa: E402
+from model_output.audio.r1 import play_to_r1_speaker  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("voice")
@@ -58,7 +58,7 @@ R1_MIC = os.getenv("R1_MIC", "pcm").lower()
 if R1_MIC not in ("pcm", "dds"):
     raise SystemExit(f".env 里 R1_MIC 只能是 pcm 或 dds（当前 {R1_MIC!r}）")
 # 各路输入/输出的细节参数见对应包下的 config.py：
-#   ingestion/audio/{mac,r1/pcm,r1/dds}、ingestion/camera/{mac,r1}、LLMOutput/audio/{mac,r1}
+#   ingestion/audio/{mac,r1/pcm,r1/dds}、ingestion/camera/{mac,r1}、model_output/audio/{mac,r1}
 
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
@@ -157,7 +157,7 @@ class VoiceChat:
             if sent == 1:
                 log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", DEVICE, VIDEO_FPS, len(frame) // 1024)
 
-    # ---------- 接收回调（注入给 LLMOutput.receive_from_gemini）----------
+    # ---------- 接收回调（注入给 model_output.receive_from_gemini）----------
     def _on_interrupted(self):
         """用户插话：立即解除半双工静音。（清空扬声器队列由接收器放 None 哨兵完成）"""
         self.speaking_until = 0.0

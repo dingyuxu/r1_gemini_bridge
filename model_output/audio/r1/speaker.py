@@ -11,7 +11,7 @@ Python SDK 目前只有 g1 的 AudioClient，直接复用。
 
 PlayStream 要求: 16 kHz / 16-bit / 单声道 PCM，分块发送。
 
-队列元素约定（由 LLMOutput.receive_from_gemini 生产）:
+队列元素约定（由 model_output.receive_from_gemini 生产）:
     bytes     一块 24 kHz int16 单声道 PCM；R1Speaker 内部重采样到 16 kHz 并攒满 0.5 s 才发一次 RPC
     None      打断哨兵：丢弃队列积压，并让机器人停止播放（PlayStop）
     TURN_END  本轮结束：把 R1Speaker 里不足 0.5 s 的尾巴 flush 出去。
