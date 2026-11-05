@@ -70,12 +70,13 @@ VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 f
 VIDEO_DUMP_DIR = os.getenv("VIDEO_DUMP_DIR", "").strip()
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
-VOICE = os.getenv("VOICE", "Zephyr")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
-LANG = os.getenv("LANG_CODE", "cmn-CN")      # 普通话；英文用 en-US
+VOICE = os.getenv("VOICE", "Kore")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
 
 SYSTEM_PROMPT = (
     "You are the voice of a Unitree R1 humanoid robot. "
-    "Reply in the language you receive "
+    "Always reply in the same language the user just spoke in this turn; "
+    "detect it from the user's speech, not from this instruction or any other context. "
+    "If you are not sure which language it was, ask briefly in that language. "
     "Keep answers short — one or two sentences — because you are talking out loud. "
     "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check. "
     "You cannot move yet; if asked to move, say that motion control is not connected."
@@ -174,8 +175,8 @@ class VoiceChat:
             system_instruction=types.Content(parts=[types.Part(text=prompt)]),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            # 不设 language_code：支持多语言，让模型按每轮用户说的语言自动选择回复语言
             speech_config=types.SpeechConfig(
-                language_code=LANG,
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
                 ),
@@ -191,7 +192,7 @@ class VoiceChat:
         )
         model = model_name()
         mic_desc = f"r1/{R1_MIC}" if DEVICE == "r1" else "mac"
-        log.info("device=%s mic=%s voice=%s lang=%s half_duplex=%s", DEVICE, mic_desc, VOICE, LANG, HALF_DUPLEX)
+        log.info("device=%s mic=%s voice=%s half_duplex=%s", DEVICE, mic_desc, VOICE, HALF_DUPLEX)
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             tasks = [
