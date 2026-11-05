@@ -1,6 +1,14 @@
 """
 Mac 摄像头采集（DEVICE=mac 时使用）：后台线程持续抓帧并编码成 JPEG，latest_jpeg() 随时返回最新一帧。
 接口与 r1_video.R1Camera 一致：start() / stop() / latest_jpeg()。
+
+    Camera 后台线程                              asyncio 主线程
+    ───────────────                              ──────────────
+    cv2.VideoCapture.read()  (~摄像头帧率)
+      缩到 WIDTH 宽 → JPEG(JPEG_QUALITY)
+      加锁覆盖 self._frame  ─── 只保留最新一帧 ───▶  latest_jpeg()  (video_loop 按 VIDEO_FPS 定时取)
+
+和麦克风不同，这里不用队列：画面过时就没有价值，排队只会让 Gemini 看到几秒前的旧画面。
 """
 from __future__ import annotations
 
@@ -10,13 +18,20 @@ from typing import Optional
 
 import cv2
 
-log = logging.getLogger("sensors")
+from . import config
+
+log = logging.getLogger("camera.mac")
 
 
-class Camera:
+class MacCameraSource:
     """后台线程持续抓帧，latest_jpeg() 随时返回最新一帧。"""
 
-    def __init__(self, source: str | int = 0, width: int = 640, quality: int = 70):
+    def __init__(
+        self,
+        source: str | int = config.DEVICE_INDEX,
+        width: int = config.WIDTH,
+        quality: int = config.JPEG_QUALITY,
+    ):
         self.source = int(source) if str(source).isdigit() else source
         self.width = width
         self.quality = quality

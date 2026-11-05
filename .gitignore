@@ -12,6 +12,7 @@ build/
 dist/
 
 # 录音 / 临时文件
+tmp/
 *.wav
 *.pcm
 *.log

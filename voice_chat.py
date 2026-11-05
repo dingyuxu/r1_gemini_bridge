@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime
+from pathlib import Path
 
 from dotenv import load_dotenv
 from google.genai import types
@@ -26,6 +28,7 @@ from google.genai import types
 load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
 from ingestion.audio.mac import MacMicSource, pump_to_gemini  # noqa: E402
+from ingestion.camera.mac import MacCameraSource  # noqa: E402
 from LLMOutput import receive_from_gemini  # noqa: E402
 from LLMOutput.audio.mac import play_to_mac_speaker  # noqa: E402
 from LLMOutput.audio.r1 import play_to_r1_speaker  # noqa: E402
@@ -41,8 +44,7 @@ OUT_RATE = 24000   # Gemini 返回语音的采样率
 DEVICE = os.getenv("DEVICE", "mac").lower()
 if DEVICE not in ("mac", "r1"):
     raise SystemExit(f".env 里 DEVICE 只能是 mac 或 r1（当前 {DEVICE!r}）")
-# DEVICE=mac 时用 Mac 上的哪个摄像头。0 = 系统默认。（麦克风见 ingestion/audio/mac/config.py；扬声器固定用系统默认输出）
-MAC_CAMERA: int | str = 0
+# DEVICE=mac 时用哪个麦克风/摄像头/扬声器，分别见 ingestion/audio/mac、ingestion/camera/mac、LLMOutput/audio/mac 下的 config.py
 
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
@@ -50,6 +52,8 @@ HALF_DUPLEX = os.getenv("HALF_DUPLEX", "1") == "1"
 # 播完后再静音这么久，等余音消失。R1 扬声器走网络推流有缓冲延迟，要留更久
 TAIL_MS = int(os.getenv("TAIL_MS", "1500" if DEVICE == "r1" else "400"))
 VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 fps 足够看懂场景，省带宽
+# 调试用：非空时把每一帧实际发给 Gemini 的 JPEG 另存到 <目录>/<启动时间>/ 下，留空不保存
+VIDEO_DUMP_DIR = os.getenv("VIDEO_DUMP_DIR", "").strip()
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
 VOICE = os.getenv("VOICE", "Zephyr")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
@@ -128,13 +132,17 @@ class VoiceChat:
         if DEVICE == "r1":
             from r1_video import R1Camera
             return R1Camera(ROBOT_IFACE, fps=max(VIDEO_FPS, 1.0))
-        from sensors import Camera
-        return Camera(MAC_CAMERA)
+        return MacCameraSource()
 
     async def video_loop(self, session, cam):
         """按 VIDEO_FPS 把最新一帧 JPEG 推给 Gemini；没有新帧就不发。"""
         last = None
         sent = 0
+        dump_dir = None
+        if VIDEO_DUMP_DIR:
+            dump_dir = Path(VIDEO_DUMP_DIR) / datetime.now().strftime("%Y%m%d-%H%M%S")
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            log.info("🗂  发送的视频帧将保存到 %s", dump_dir.resolve())
         while True:
             await asyncio.sleep(1.0 / VIDEO_FPS)
             frame = cam.latest_jpeg()
@@ -143,6 +151,10 @@ class VoiceChat:
             last = frame
             await session.send_realtime_input(video=types.Blob(data=frame, mime_type="image/jpeg"))
             sent += 1
+            if dump_dir:
+                # 保存的就是刚发出去的同一份字节；文件名 = 序号_时分秒.毫秒
+                name = f"{sent:05d}_{datetime.now().strftime('%H%M%S.%f')[:-3]}.jpg"
+                await asyncio.to_thread((dump_dir / name).write_bytes, frame)
             if sent == 1:
                 log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", DEVICE, VIDEO_FPS, len(frame) // 1024)
 

@@ -3,7 +3,7 @@ R1 前置相机适配：通过 videohub 服务 (VideoClient.GetImageSample) 轮�
 
 实测 R1 返回 1280x720 JPEG，约 350 KB，单次 RPC ~40 ms。
 给 Gemini Live 用不需要这么大，这里缩到 width 宽、重新编码后缓存最新一帧，
-接口与 sensors.Camera 一致：start() / stop() / latest_jpeg()。
+接口与 ingestion.camera.mac.MacCameraSource 一致：start() / stop() / latest_jpeg()。
 """
 from __future__ import annotations
 
