@@ -1,7 +1,10 @@
 """
-R1 机器人麦克风输入。
+R1 机器人麦克风输入，两种来源二选一（.env 的 R1_MIC）：
 
-R1 不会把原始麦克风音频发到网络上，目前唯一可用的输入是固件 ASR 识别后的文字，
-走 DDS 话题发布，对应子包 `dds/`。将来如果拿得到原始 PCM，可以平行加一个子包
-（例如 `pcm/`），与 `ingestion.audio.mac` 一样走音频流路径。
+    pcm/  原始音频：麦克风在"唤醒模式"下固件以 UDP 组播发出 16 kHz PCM，直接流给 Gemini，
+          由 Gemini 做 VAD / 识别 / 打断。与 ingestion.audio.mac 走同一条 pump_to_gemini 路径。（默认）
+    dds/  固件 ASR 文字：订阅 DDS 话题 rt/audio_msg，把识别好的整句文字作为用户轮次发给 Gemini。
+          不依赖唤醒模式，但 Gemini 听不到声音本身，打断/半双工只能在本地判断。（fallback）
+
+两者不要同时启用，否则一句话会进 Gemini 两遍。
 """

@@ -1,6 +1,7 @@
 # R1 × Gemini Live 语音/视频对话
 
-对着 R1 说话 → 宇树内置 ASR 转文字 → Gemini Live（可看 R1 前置相机）→ Gemini 语音 → R1 扬声器播放。
+对着 R1 说话 → Gemini Live（可看 R1 前置相机）→ Gemini 语音 → R1 扬声器播放。
+R1 麦克风有两条路：组播原始音频流（默认，Gemini 自己做识别/打断）或 宇树内置 ASR 文字（fallback）。
 
 ## 1. 安装
 
@@ -39,7 +40,14 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `.env` | 效果 |
 |---|---|
 | `DEVICE=mac` | Mac 麦克风 + 扬声器 + 摄像头（本地测试，不连机器人，建议戴耳机） |
-| `DEVICE=r1` | R1 麦克风(ASR) + 扬声器 + 前置相机（需要网线 + `ROBOT_IFACE`） |
+| `DEVICE=r1` | R1 麦克风 + 扬声器 + 前置相机（需要网线 + `ROBOT_IFACE`） |
+
+`DEVICE=r1` 时再用 `R1_MIC` 选麦克风来源：
+
+| `R1_MIC` | 数据 | 前提 | 效果 |
+|---|---|---|---|
+| `pcm`（默认） | UDP 组播 `239.168.123.161:5555` 的 16 kHz PCM 音频流 | 麦克风需用 APP/遥控器切到**唤醒模式** | 与 Mac 模式一致：Gemini 自己做 VAD/识别/打断，能看到输入转写 |
+| `dds` | DDS 话题 `rt/audio_msg` 的固件 ASR 文字 | 无 | 整句文字发给 Gemini；Gemini 听不到声音，打断/半双工只能本地判断 |
 
 然后启动：
 
@@ -51,20 +59,24 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 
 1. 网线连接 R1（或同一 Wi‑Fi），确认能 `ping 192.168.123.161`（以实际 IP 为准）
 2. `.env` 改成 `ROBOT_IFACE=en7`（用 `ifconfig` 找到连 R1 的网卡）
-3. 先用 `.venv/bin/python check_r1_mic.py` 确认能收到机器人 ASR 文字
-4. `.env` 设 `DEVICE=r1`，运行 `.venv/bin/python voice_chat.py`，对着机器人说话
+3. 先用 `.venv/bin/python check_r1_mic.py` 走一遍：列 DDS 话题 → 监听组播音频 → 订阅 ASR 文字，最后会建议 `R1_MIC` 该填什么
+4. `.env` 设 `DEVICE=r1`（及 `R1_MIC`），运行 `.venv/bin/python voice_chat.py`，对着机器人说话
 
 ## 文件说明
 
 | 文件 | 作用 |
 |---|---|
 | `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工 |
-| `ingestion/audio/mac/` | Mac 麦克风采集：`config.py` 采样参数，`source.py` `MacMicSource`（PortAudio 回调 → asyncio 队列） |
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
-| `ingestion/audio/r1/dds/` | R1 麦克风（固件 ASR 文字）：`config.py` 话题/噪音阈值，`source.py` `R1AsrSource`（订阅 DDS `rt/audio_msg` → 去重/过滤 → asyncio 队列），`pump.py` `pump_to_gemini`（半双工门控 → `send_client_content`） |
-| `LLMOutput/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
-| `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
+| `ingestion/audio/pump.py` | 通用 PCM 源 → Gemini 推送循环 `pump_to_gemini`（半双工时发静音帧保持流连续）；Mac 麦克风与 R1 组播麦克风共用 |
+| `ingestion/audio/mac/` | Mac 麦克风采集：`config.py` 采样参数，`source.py` `MacMicSource`（PortAudio 回调 → asyncio 队列） |
+| `ingestion/audio/r1/pcm/` | R1 麦克风原始音频：`config.py` 组播地址/网段，`source.py` `R1MicSource`（加入组播 → `loop.add_reader` 收 UDP → asyncio 队列；5 s 无数据告警） |
+| `ingestion/audio/r1/dds/` | R1 麦克风固件 ASR 文字：`config.py` 话题/噪音阈值，`source.py` `R1AsrSource`（订阅 DDS `rt/audio_msg` → 去重/过滤 → asyncio 队列），`pump.py` `pump_to_gemini`（半双工门控 → `send_client_content`） |
 | `ingestion/camera/mac/` | Mac 摄像头采集：`config.py` 设备/尺寸/质量，`source.py` `MacCameraSource`（后台线程抓帧 → 最新一帧 JPEG） |
+| `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
+| `LLMOutput/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列 |
+| `LLMOutput/audio/mac/` | Mac 扬声器播放循环 |
+| `LLMOutput/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
 | `location.py` | 把机器人所在位置注入 system prompt |
 | `check_api.py` | Gemini 连通性检查 |
-| `check_r1_mic.py` | 单独验证 R1 ASR 话题 |
+| `check_r1_mic.py` | R1 麦克风链路检查：DDS 话题列表 + 组播音频 + ASR 文字 |

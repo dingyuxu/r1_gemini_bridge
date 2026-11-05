@@ -2,7 +2,9 @@
 Stage 1：纯语音对话（不挂任何机器人工具）。
 
     DEVICE=mac   Mac 麦克风(音频流) ──► Gemini Live ──► Gemini 语音 ──► Mac 扬声器；Mac 摄像头
-    DEVICE=r1    R1 麦克风 → 宇树 ASR → rt/audio_msg(文字) ──► Gemini Live ──► Gemini 语音 ──► R1 扬声器；R1 前置相机
+    DEVICE=r1    R1 麦克风 ──► Gemini Live ──► Gemini 语音 ──► R1 扬声器；R1 前置相机
+                 R1_MIC=pcm  组播原始音频流（需麦克风处于唤醒模式；默认）
+                 R1_MIC=dds  固件 ASR 文字（rt/audio_msg）
 
 用法:  在 .env 里设置 DEVICE=mac 或 DEVICE=r1，然后
        .venv/bin/python voice_chat.py
@@ -27,10 +29,11 @@ from google.genai import types
 
 load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
+from ingestion.audio import PcmSource, pump_to_gemini as pump_pcm  # noqa: E402
 from ingestion.audio.mac import MacMicSource  # noqa: E402
-from ingestion.audio.mac import pump_to_gemini as pump_mac_mic  # noqa: E402
 from ingestion.audio.r1.dds import R1AsrSource  # noqa: E402
 from ingestion.audio.r1.dds import pump_to_gemini as pump_r1_asr  # noqa: E402
+from ingestion.audio.r1.pcm import R1MicSource  # noqa: E402
 from ingestion.camera.mac import MacCameraSource  # noqa: E402
 from ingestion.camera.r1 import R1CameraSource  # noqa: E402
 from LLMOutput import receive_from_gemini  # noqa: E402
@@ -44,12 +47,18 @@ OUT_RATE = 24000   # Gemini 返回语音的采样率
 
 # ---- 设备选择（唯一开关：.env 里的 DEVICE）----
 #   mac : Mac 麦克风(音频流) + Mac 扬声器 + Mac 摄像头
-#   r1  : R1 麦克风(固件 ASR 文字) + R1 扬声器 + R1 前置相机
+#   r1  : R1 麦克风 + R1 扬声器 + R1 前置相机
 DEVICE = os.getenv("DEVICE", "mac").lower()
 if DEVICE not in ("mac", "r1"):
     raise SystemExit(f".env 里 DEVICE 只能是 mac 或 r1（当前 {DEVICE!r}）")
+# DEVICE=r1 时麦克风走哪条路：
+#   pcm : 组播原始音频流 → Gemini 自己做 VAD/识别/打断（需麦克风处于唤醒模式）
+#   dds : 固件 ASR 文字 → 整句发给 Gemini（不依赖唤醒模式，但 Gemini 听不到声音）
+R1_MIC = os.getenv("R1_MIC", "pcm").lower()
+if R1_MIC not in ("pcm", "dds"):
+    raise SystemExit(f".env 里 R1_MIC 只能是 pcm 或 dds（当前 {R1_MIC!r}）")
 # 各路输入/输出的细节参数见对应包下的 config.py：
-#   ingestion/audio/{mac,r1/dds}、ingestion/camera/{mac,r1}、LLMOutput/audio/{mac,r1}
+#   ingestion/audio/{mac,r1/pcm,r1/dds}、ingestion/camera/{mac,r1}、LLMOutput/audio/{mac,r1}
 
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
@@ -84,8 +93,8 @@ class VoiceChat:
         self.spk_q: asyncio.Queue = asyncio.Queue()   # bytes 音频块 / None 打断 / TURN_END 本轮结束
         self.speaking_until = 0.0   # 单调时钟：在此之前认为 Gemini 正在说话
         self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
-        self.r1_asr: R1AsrSource | None = None
-        self.mac_mic: MacMicSource | None = None
+        self.pcm_mic: PcmSource | None = None     # MacMicSource 或 R1MicSource（音频流路径）
+        self.r1_asr: R1AsrSource | None = None    # 固件 ASR 文字路径
 
     # ---------- 麦克风（半双工门控，注入给各输入源的 pump）----------
     def _is_speaking(self) -> bool:
@@ -181,7 +190,8 @@ class VoiceChat:
             ),
         )
         model = model_name()
-        log.info("device=%s voice=%s lang=%s half_duplex=%s", DEVICE, VOICE, LANG, HALF_DUPLEX)
+        mic_desc = f"r1/{R1_MIC}" if DEVICE == "r1" else "mac"
+        log.info("device=%s mic=%s voice=%s lang=%s half_duplex=%s", DEVICE, mic_desc, VOICE, LANG, HALF_DUPLEX)
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             tasks = [
@@ -195,7 +205,8 @@ class VoiceChat:
             if cam:
                 cam.start()
                 tasks.append(asyncio.create_task(self.video_loop(session, cam)))
-            if DEVICE == "r1":
+            if DEVICE == "r1" and R1_MIC == "dds":
+                # 文字路径：固件 ASR → 整句发给 Gemini
                 self.r1_asr = R1AsrSource(self.loop, ROBOT_IFACE, min_confidence=ASR_MIN_CONF)
                 await asyncio.to_thread(self.r1_asr.start)
                 tasks.append(asyncio.create_task(pump_r1_asr(
@@ -205,10 +216,11 @@ class VoiceChat:
                     on_interrupt=self._on_barge_in,
                 )))
             else:
-                self.mac_mic = MacMicSource(self.loop)
-                self.mac_mic.start()
+                # 音频流路径：Mac 麦克风 / R1 组播麦克风 → 同一个 pump
+                self.pcm_mic = R1MicSource(self.loop) if DEVICE == "r1" else MacMicSource(self.loop)
+                self.pcm_mic.start()
                 tasks.append(asyncio.create_task(
-                    pump_mac_mic(self.mac_mic, session, is_muted=self._gemini_speaking)
+                    pump_pcm(self.pcm_mic, session, is_muted=self._gemini_speaking)
                 ))
             log.info("✅ 已连接。开始说话吧（Ctrl-C 退出）")
             try:
@@ -216,8 +228,8 @@ class VoiceChat:
             finally:
                 for t in tasks:
                     t.cancel()
-                if self.mac_mic:
-                    self.mac_mic.stop()
+                if self.pcm_mic:
+                    self.pcm_mic.stop()
                 if cam:
                     cam.stop()
                 if self.r1_asr:

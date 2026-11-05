@@ -1,1 +1,4 @@
-"""音频输入源。"""
+"""音频输入源。PCM 源（mac、r1.pcm）共用 pump_to_gemini 推送。"""
+from .pump import PcmSource, pump_to_gemini
+
+__all__ = ["PcmSource", "pump_to_gemini"]
