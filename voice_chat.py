@@ -29,6 +29,7 @@ load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
 from ingestion.audio.mac import MacMicSource, pump_to_gemini  # noqa: E402
 from ingestion.camera.mac import MacCameraSource  # noqa: E402
+from ingestion.camera.r1 import R1CameraSource  # noqa: E402
 from LLMOutput import receive_from_gemini  # noqa: E402
 from LLMOutput.audio.mac import play_to_mac_speaker  # noqa: E402
 from LLMOutput.audio.r1 import play_to_r1_speaker  # noqa: E402
@@ -130,8 +131,7 @@ class VoiceChat:
     # ---------- 视频 ----------
     def _make_camera(self):
         if DEVICE == "r1":
-            from r1_video import R1Camera
-            return R1Camera(ROBOT_IFACE, fps=max(VIDEO_FPS, 1.0))
+            return R1CameraSource(ROBOT_IFACE)   # 截图频率见 ingestion/camera/r1/config.py
         return MacCameraSource()
 
     async def video_loop(self, session, cam):

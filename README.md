@@ -63,7 +63,7 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
 | `r1_asr.py` | 订阅 R1 内置 ASR 文字（DDS `rt/audio_msg`） |
 | `LLMOutput/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
-| `r1_video.py` | R1 前置相机抓帧（videohub `GetImageSample`） |
+| `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
 | `ingestion/camera/mac/` | Mac 摄像头采集：`config.py` 设备/尺寸/质量，`source.py` `MacCameraSource`（后台线程抓帧 → 最新一帧 JPEG） |
 | `location.py` | 把机器人所在位置注入 system prompt |
 | `check_api.py` | Gemini 连通性检查 |

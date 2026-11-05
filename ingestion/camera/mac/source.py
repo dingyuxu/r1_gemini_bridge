@@ -1,6 +1,6 @@
 """
 Mac 摄像头采集（DEVICE=mac 时使用）：后台线程持续抓帧并编码成 JPEG，latest_jpeg() 随时返回最新一帧。
-接口与 r1_video.R1Camera 一致：start() / stop() / latest_jpeg()。
+接口与 ingestion.camera.r1.R1CameraSource 一致：start() / stop() / latest_jpeg()。
 
     Camera 后台线程                              asyncio 主线程
     ───────────────                              ──────────────
