@@ -28,6 +28,7 @@ from gemini_client import make_client, model_name  # noqa: E402
 from ingestion.audio.mac import MacMicSource, pump_to_gemini  # noqa: E402
 from LLMOutput import receive_from_gemini  # noqa: E402
 from LLMOutput.audio.mac import play_to_mac_speaker  # noqa: E402
+from LLMOutput.audio.r1 import play_to_r1_speaker  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("voice")
@@ -71,10 +72,9 @@ VISION_PROMPT = (
 class VoiceChat:
     def __init__(self):
         self.loop = asyncio.get_running_loop()
-        self.spk_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.spk_q: asyncio.Queue = asyncio.Queue()   # bytes 音频块 / None 打断 / TURN_END 本轮结束
         self.speaking_until = 0.0   # 单调时钟：在此之前认为 Gemini 正在说话
         self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
-        self.r1_speaker = None
         self.r1_asr = None
         self.mac_mic: MacMicSource | None = None
 
@@ -119,23 +119,9 @@ class VoiceChat:
 
     async def speaker_loop(self):
         if DEVICE == "r1":
-            await self._speaker_loop_r1()
+            await play_to_r1_speaker(self.spk_q, ROBOT_IFACE, on_before_play=self._mark_speaking)
         else:
             await play_to_mac_speaker(self.spk_q, on_before_play=self._mark_speaking)
-
-    async def _speaker_loop_r1(self):
-        from r1_audio import R1Speaker
-        spk = await asyncio.to_thread(R1Speaker, ROBOT_IFACE)
-        self.r1_speaker = spk
-        while True:
-            data = await self.spk_q.get()
-            if data is None:
-                while not self.spk_q.empty():
-                    self.spk_q.get_nowait()
-                await asyncio.to_thread(spk.stop)
-                continue
-            self._mark_speaking(data)
-            await asyncio.to_thread(spk.play, data)
 
     # ---------- 视频 ----------
     def _make_camera(self):
@@ -165,11 +151,6 @@ class VoiceChat:
         """用户插话：立即解除半双工静音。（清空扬声器队列由接收器放 None 哨兵完成）"""
         self.speaking_until = 0.0
         self.audio_end = 0.0
-
-    async def _on_turn_complete(self):
-        """一轮回复结束：R1 扬声器内部攒 0.5 s 才发，把不足的尾巴推出去。"""
-        if DEVICE == "r1" and self.r1_speaker:
-            await asyncio.to_thread(self.r1_speaker.flush)
 
     # ---------- 主流程 ----------
     async def run(self):
@@ -206,7 +187,6 @@ class VoiceChat:
                 asyncio.create_task(receive_from_gemini(
                     session, self.spk_q,
                     on_interrupted=self._on_interrupted,
-                    on_turn_complete=self._on_turn_complete,
                 )),
                 asyncio.create_task(self.speaker_loop()),
             ]

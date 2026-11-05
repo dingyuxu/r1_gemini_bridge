@@ -62,7 +62,7 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `ingestion/audio/mac/` | Mac 麦克风采集：`config.py` 采样参数，`source.py` `MacMicSource`（PortAudio 回调 → asyncio 队列） |
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
 | `r1_asr.py` | 订阅 R1 内置 ASR 文字（DDS `rt/audio_msg`） |
-| `r1_audio.py` | Gemini 24 kHz 语音 → 16 kHz → R1 扬声器 `PlayStream` |
+| `LLMOutput/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
 | `r1_video.py` | R1 前置相机抓帧（videohub `GetImageSample`） |
 | `sensors.py` | Mac 摄像头采集（`DEVICE=mac` 时使用） |
 | `location.py` | 把机器人所在位置注入 system prompt |
