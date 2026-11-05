@@ -27,7 +27,10 @@ from google.genai import types
 
 load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
-from ingestion.audio.mac import MacMicSource, pump_to_gemini  # noqa: E402
+from ingestion.audio.mac import MacMicSource  # noqa: E402
+from ingestion.audio.mac import pump_to_gemini as pump_mac_mic  # noqa: E402
+from ingestion.audio.r1.dds import R1AsrSource  # noqa: E402
+from ingestion.audio.r1.dds import pump_to_gemini as pump_r1_asr  # noqa: E402
 from ingestion.camera.mac import MacCameraSource  # noqa: E402
 from ingestion.camera.r1 import R1CameraSource  # noqa: E402
 from LLMOutput import receive_from_gemini  # noqa: E402
@@ -45,7 +48,8 @@ OUT_RATE = 24000   # Gemini 返回语音的采样率
 DEVICE = os.getenv("DEVICE", "mac").lower()
 if DEVICE not in ("mac", "r1"):
     raise SystemExit(f".env 里 DEVICE 只能是 mac 或 r1（当前 {DEVICE!r}）")
-# DEVICE=mac 时用哪个麦克风/摄像头/扬声器，分别见 ingestion/audio/mac、ingestion/camera/mac、LLMOutput/audio/mac 下的 config.py
+# 各路输入/输出的细节参数见对应包下的 config.py：
+#   ingestion/audio/{mac,r1/dds}、ingestion/camera/{mac,r1}、LLMOutput/audio/{mac,r1}
 
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
@@ -80,38 +84,23 @@ class VoiceChat:
         self.spk_q: asyncio.Queue = asyncio.Queue()   # bytes 音频块 / None 打断 / TURN_END 本轮结束
         self.speaking_until = 0.0   # 单调时钟：在此之前认为 Gemini 正在说话
         self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
-        self.r1_asr = None
+        self.r1_asr: R1AsrSource | None = None
         self.mac_mic: MacMicSource | None = None
 
-    # ---------- 麦克风 ----------
-    def _gemini_speaking(self) -> bool:
-        """半双工门控：Gemini 正在说话（含尾部余音）时为 True，输入侧据此静音/丢弃。"""
-        return HALF_DUPLEX and self.loop.time() < self.speaking_until
+    # ---------- 麦克风（半双工门控，注入给各输入源的 pump）----------
+    def _is_speaking(self) -> bool:
+        """Gemini 正在说话（含尾部余音）。"""
+        return self.loop.time() < self.speaking_until
 
-    async def robot_asr_loop(self, session):
-        """机器人 ASR 文字 -> 作为用户轮次发给 Gemini。"""
-        from r1_asr import R1Asr
-        asr = R1Asr(self.loop, ROBOT_IFACE, min_confidence=ASR_MIN_CONF)
-        await asyncio.to_thread(asr.start)
-        self.r1_asr = asr
-        print("\n🎤 (对着机器人说话)", flush=True)
-        while True:
-            r = await asr.queue.get()
-            speaking = self.loop.time() < self.speaking_until
-            if speaking and HALF_DUPLEX:
-                # 机器人正在播 Gemini 的声音，ASR 听到的多半是它自己 -> 丢弃
-                log.info("🔇 忽略(Gemini 说话中): %r", r.text)
-                continue
-            if speaking:
-                # 允许打断：停掉播放，再把新话发过去
-                self.spk_q.put_nowait(None)
-                self.speaking_until = 0.0
-                self.audio_end = 0.0
-            print(f"\n🎤 你(机器人ASR, conf={r.confidence:.2f}, angle={r.angle:.0f}°): {r.text}", flush=True)
-            await session.send_client_content(
-                turns=types.Content(role="user", parts=[types.Part(text=r.text)]),
-                turn_complete=True,
-            )
+    def _gemini_speaking(self) -> bool:
+        """半双工门控：Gemini 正在说话时为 True，输入侧据此静音/丢弃。HALF_DUPLEX=0 时恒 False。"""
+        return HALF_DUPLEX and self._is_speaking()
+
+    def _on_barge_in(self) -> None:
+        """全双工下用户插话：停掉播放、解除静音，再让输入侧把新话发过去。"""
+        self.spk_q.put_nowait(None)
+        self.speaking_until = 0.0
+        self.audio_end = 0.0
 
     # ---------- 扬声器 ----------
     def _mark_speaking(self, data: bytes):
@@ -207,12 +196,19 @@ class VoiceChat:
                 cam.start()
                 tasks.append(asyncio.create_task(self.video_loop(session, cam)))
             if DEVICE == "r1":
-                tasks.append(asyncio.create_task(self.robot_asr_loop(session)))
+                self.r1_asr = R1AsrSource(self.loop, ROBOT_IFACE, min_confidence=ASR_MIN_CONF)
+                await asyncio.to_thread(self.r1_asr.start)
+                tasks.append(asyncio.create_task(pump_r1_asr(
+                    self.r1_asr, session,
+                    is_muted=self._gemini_speaking,
+                    is_speaking=self._is_speaking,
+                    on_interrupt=self._on_barge_in,
+                )))
             else:
                 self.mac_mic = MacMicSource(self.loop)
                 self.mac_mic.start()
                 tasks.append(asyncio.create_task(
-                    pump_to_gemini(self.mac_mic, session, is_muted=self._gemini_speaking)
+                    pump_mac_mic(self.mac_mic, session, is_muted=self._gemini_speaking)
                 ))
             log.info("✅ 已连接。开始说话吧（Ctrl-C 退出）")
             try:

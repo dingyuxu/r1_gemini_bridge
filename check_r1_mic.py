@@ -11,7 +11,9 @@ from dotenv import load_dotenv
 
 load_dotenv(".env")
 IFACE = os.getenv("ROBOT_IFACE", "en7")
-TOPIC = os.getenv("R1_MIC_TOPIC", "rt/audio_msg")
+from ingestion.audio.r1.dds import config as asr_config  # noqa: E402
+
+TOPIC = os.getenv("R1_MIC_TOPIC", asr_config.TOPIC)
 SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 10.0
 
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber  # noqa: E402
