@@ -6,7 +6,7 @@ Mac 摄像头采集（DEVICE=mac 时使用）：后台线程持续抓帧并编�
     ───────────────                              ──────────────
     cv2.VideoCapture.read()  (~摄像头帧率)
       缩到 WIDTH 宽 → JPEG(JPEG_QUALITY)
-      加锁覆盖 self._frame  ─── 只保留最新一帧 ───▶  latest_jpeg()  (video_loop 按 VIDEO_FPS 定时取)
+      加锁覆盖 self._frame  ─── 只保留最新一帧 ───▶  latest_jpeg()  (ingestion.camera.pump_video_to_gemini 按 VIDEO_FPS 定时取)
 
 和麦克风不同，这里不用队列：画面过时就没有价值，排队只会让 Gemini 看到几秒前的旧画面。
 """

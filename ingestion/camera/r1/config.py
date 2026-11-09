@@ -4,7 +4,7 @@ R1 前置相机采集参数。
 from __future__ import annotations
 
 # 向机器人要截图的频率（次/秒），决定缓存里的最新帧有多新（最多旧 1/CAPTURE_FPS 秒）。
-# 与发给 Gemini 的频率（.env 的 VIDEO_FPS）是两回事：这里只管"多久截一次"，发送由 video_loop 控制。
+# 与发给 Gemini 的频率（.env 的 VIDEO_FPS）是两回事：这里只管"多久截一次"，发送由 ingestion.camera.pump_video_to_gemini 控制。
 CAPTURE_FPS = 1.0
 
 # 是否在发给 Gemini 前压缩（缩小 + 重新编码 JPEG）。

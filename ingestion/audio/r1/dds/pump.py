@@ -13,7 +13,7 @@ Gemini 服务端的 VAD / 打断检测对它不起作用，"要不要丢、要�
 
 用法:
     src = R1AsrSource(loop, iface); src.start()
-    asyncio.create_task(pump_to_gemini(src, session, is_muted=..., is_speaking=..., on_interrupt=...))
+    asyncio.create_task(pump_asr_text_to_gemini(src, session, is_muted=..., is_speaking=..., on_interrupt=...))
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from .source import R1AsrSource
 log = logging.getLogger("mic.r1.dds")
 
 
-async def pump_to_gemini(
+async def pump_asr_text_to_gemini(
     src: R1AsrSource,
     session,
     is_muted: Callable[[], bool] = lambda: False,

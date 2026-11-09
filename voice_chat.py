@@ -21,19 +21,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from datetime import datetime
-from pathlib import Path
 
 from dotenv import load_dotenv
 from google.genai import types
 
 load_dotenv(".env")
 from gemini_client import make_client, model_name  # noqa: E402
-from ingestion.audio import PcmSource, pump_to_gemini as pump_pcm  # noqa: E402
+from ingestion.audio import PcmSource, pump_pcm_to_gemini  # noqa: E402
 from ingestion.audio.mac import MacMicSource  # noqa: E402
-from ingestion.audio.r1.dds import R1AsrSource  # noqa: E402
-from ingestion.audio.r1.dds import pump_to_gemini as pump_r1_asr  # noqa: E402
+from ingestion.audio.r1.dds import R1AsrSource, pump_asr_text_to_gemini  # noqa: E402
 from ingestion.audio.r1.pcm import R1MicSource  # noqa: E402
+from ingestion.camera import CameraSource, pump_video_to_gemini  # noqa: E402
 from ingestion.camera.mac import MacCameraSource  # noqa: E402
 from ingestion.camera.r1 import R1CameraSource  # noqa: E402
 from model_output import receive_from_gemini  # noqa: E402
@@ -59,6 +57,7 @@ if R1_MIC not in ("pcm", "dds"):
     raise SystemExit(f".env 里 R1_MIC 只能是 pcm 或 dds（当前 {R1_MIC!r}）")
 # 各路输入/输出的细节参数见对应包下的 config.py：
 #   ingestion/audio/{mac,r1/pcm,r1/dds}、ingestion/camera/{mac,r1}、model_output/audio/{mac,r1}
+# 音频/视频推送循环与设备无关：ingestion/audio/pump.py、ingestion/camera/pump.py
 
 # 半双工：Gemini 说话时静音麦克风，防止扬声器回声被当成"插话"。
 # 戴耳机时可设 HALF_DUPLEX=0 恢复随时打断。
@@ -128,34 +127,10 @@ class VoiceChat:
             await play_to_mac_speaker(self.spk_q, on_before_play=self._mark_speaking)
 
     # ---------- 视频 ----------
-    def _make_camera(self):
+    def _make_camera(self) -> CameraSource:
         if DEVICE == "r1":
             return R1CameraSource(ROBOT_IFACE)   # 截图频率见 ingestion/camera/r1/config.py
         return MacCameraSource()
-
-    async def video_loop(self, session, cam):
-        """按 VIDEO_FPS 把最新一帧 JPEG 推给 Gemini；没有新帧就不发。"""
-        last = None
-        sent = 0
-        dump_dir = None
-        if VIDEO_DUMP_DIR:
-            dump_dir = Path(VIDEO_DUMP_DIR) / datetime.now().strftime("%Y%m%d-%H%M%S")
-            dump_dir.mkdir(parents=True, exist_ok=True)
-            log.info("🗂  发送的视频帧将保存到 %s", dump_dir.resolve())
-        while True:
-            await asyncio.sleep(1.0 / VIDEO_FPS)
-            frame = cam.latest_jpeg()
-            if not frame or frame is last:
-                continue
-            last = frame
-            await session.send_realtime_input(video=types.Blob(data=frame, mime_type="image/jpeg"))
-            sent += 1
-            if dump_dir:
-                # 保存的就是刚发出去的同一份字节；文件名 = 序号_时分秒.毫秒
-                name = f"{sent:05d}_{datetime.now().strftime('%H%M%S.%f')[:-3]}.jpg"
-                await asyncio.to_thread((dump_dir / name).write_bytes, frame)
-            if sent == 1:
-                log.info("📷 视频流已开始 (%s, %.1f fps, %d KB/帧)", DEVICE, VIDEO_FPS, len(frame) // 1024)
 
     # ---------- 接收回调（注入给 model_output.receive_from_gemini）----------
     def _on_interrupted(self):
@@ -205,12 +180,14 @@ class VoiceChat:
             cam = self._make_camera()
             if cam:
                 cam.start()
-                tasks.append(asyncio.create_task(self.video_loop(session, cam)))
+                tasks.append(asyncio.create_task(
+                    pump_video_to_gemini(cam, session, fps=VIDEO_FPS, dump_dir=VIDEO_DUMP_DIR or None)
+                ))
             if DEVICE == "r1" and R1_MIC == "dds":
                 # 文字路径：固件 ASR → 整句发给 Gemini
                 self.r1_asr = R1AsrSource(self.loop, ROBOT_IFACE, min_confidence=ASR_MIN_CONF)
                 await asyncio.to_thread(self.r1_asr.start)
-                tasks.append(asyncio.create_task(pump_r1_asr(
+                tasks.append(asyncio.create_task(pump_asr_text_to_gemini(
                     self.r1_asr, session,
                     is_muted=self._gemini_speaking,
                     is_speaking=self._is_speaking,
@@ -221,7 +198,7 @@ class VoiceChat:
                 self.pcm_mic = R1MicSource(self.loop) if DEVICE == "r1" else MacMicSource(self.loop)
                 self.pcm_mic.start()
                 tasks.append(asyncio.create_task(
-                    pump_pcm(self.pcm_mic, session, is_muted=self._gemini_speaking)
+                    pump_pcm_to_gemini(self.pcm_mic, session, is_muted=self._gemini_speaking)
                 ))
             log.info("✅ 已连接。开始说话吧（Ctrl-C 退出）")
             try:

@@ -13,7 +13,7 @@ Mac 麦克风（ingestion.audio.mac）和 R1 组播麦克风（ingestion.audio.r
 
 用法:
     mic = MacMicSource(loop); mic.start()
-    asyncio.create_task(pump_to_gemini(mic, session, is_muted=lambda: ...))
+    asyncio.create_task(pump_pcm_to_gemini(mic, session, is_muted=lambda: ...))
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ class PcmSource(Protocol):
     def chunks(self) -> AsyncIterator[bytes]: ...
 
 
-async def pump_to_gemini(
+async def pump_pcm_to_gemini(
     src: PcmSource,
     session,
     is_muted: Callable[[], bool] = lambda: False,

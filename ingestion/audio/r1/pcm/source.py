@@ -10,7 +10,7 @@ R1 麦克风（UDP 组播）→ 16 kHz int16 PCM 块 的异步数据源。
       recv 一个 UDP 包 → put_nowait(queue)          async for chunk in src.chunks():
                                                        ... 发给 Gemini
 
-与 MacMicSource 接口一致（start / stop / chunks / mime_type），所以共用 ingestion.audio.pump_to_gemini。
+与 MacMicSource 接口一致（start / stop / chunks / mime_type），所以共用 ingestion.audio.pump_pcm_to_gemini。
 
 用法:
     src = R1MicSource(asyncio.get_running_loop())

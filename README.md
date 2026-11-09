@@ -68,10 +68,11 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 |---|---|
 | `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工 |
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
-| `ingestion/audio/pump.py` | 通用 PCM 源 → Gemini 推送循环 `pump_to_gemini`（半双工时发静音帧保持流连续）；Mac 麦克风与 R1 组播麦克风共用 |
+| `ingestion/audio/pump.py` | 通用 PCM 源 → Gemini 推送循环 `pump_pcm_to_gemini`（半双工时发静音帧保持流连续）；Mac 麦克风与 R1 组播麦克风共用 |
 | `ingestion/audio/mac/` | Mac 麦克风采集：`config.py` 采样参数，`source.py` `MacMicSource`（PortAudio 回调 → asyncio 队列） |
 | `ingestion/audio/r1/pcm/` | R1 麦克风原始音频：`config.py` 组播地址/网段，`source.py` `R1MicSource`（加入组播 → `loop.add_reader` 收 UDP → asyncio 队列；5 s 无数据告警） |
-| `ingestion/audio/r1/dds/` | R1 麦克风固件 ASR 文字：`config.py` 话题/噪音阈值，`source.py` `R1AsrSource`（订阅 DDS `rt/audio_msg` → 去重/过滤 → asyncio 队列），`pump.py` `pump_to_gemini`（半双工门控 → `send_client_content`） |
+| `ingestion/audio/r1/dds/` | R1 麦克风固件 ASR 文字：`config.py` 话题/噪音阈值，`source.py` `R1AsrSource`（订阅 DDS `rt/audio_msg` → 去重/过滤 → asyncio 队列），`pump.py` `pump_asr_text_to_gemini`（半双工门控 → `send_client_content`） |
+| `ingestion/camera/pump.py` | 通用摄像头源 → Gemini 推送循环 `pump_video_to_gemini`（按 `VIDEO_FPS` 取最新一帧 JPEG，无新帧不发；可选 `VIDEO_DUMP_DIR` 落盘）；Mac 摄像头与 R1 前置相机共用 |
 | `ingestion/camera/mac/` | Mac 摄像头采集：`config.py` 设备/尺寸/质量，`source.py` `MacCameraSource`（后台线程抓帧 → 最新一帧 JPEG） |
 | `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
 | `model_output/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列 |
