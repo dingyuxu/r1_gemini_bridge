@@ -5,6 +5,9 @@ numpy>=1.26
 python-dotenv>=1.0
 # MuJoCo：robot_view 加载 R1 模型用。固定 3.15.x —— 模型加载和槽位表是在 3.15.0 上验证的（check_mujoco_model.py）
 mujoco==3.15.*
+# robot_view 网页服务（python -m robot_view）
+fastapi>=0.110
+uvicorn>=0.27
 # 机器人 SDK（Mac 上可先不装，程序会自动进入 SIM 仿真模式）
 # unitree_sdk2py 需从源码安装：
 #   git clone https://github.com/unitreerobotics/unitree_sdk2_python && cd unitree_sdk2_python && pip install -e .

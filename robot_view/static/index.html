@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>R1 robot_view</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- three.js 放在本地 static/vendor/（r170，MIT），不依赖 CDN；importmap 让 app.js 能写 import 'three' -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three.module.js",
+        "three/addons/": "/static/vendor/addons/"
+      }
+    }
+  </script>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #1a2230; color: #e6e8ee;
+                 font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+    #viewport { position: fixed; inset: 0; }
+    #viewport canvas { display: block; width: 100%; height: 100%; }
+    #info { position: absolute; top: 10px; left: 10px; padding: 4px 10px; border-radius: 999px; font-size: 12px;
+            background: rgba(23, 26, 33, .85); border: 1px solid #2a2f3a; pointer-events: none; }
+    #hint { position: absolute; bottom: 8px; left: 10px; font-size: 11px; color: #8b93a7; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="viewport">
+    <div id="info">正在加载模型…</div>
+    <div id="hint">左键拖动旋转 · 滚轮缩放 · 右键拖动平移</div>
+  </div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

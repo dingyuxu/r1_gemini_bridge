@@ -80,7 +80,7 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `model_output/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
 | `location.py` | 把机器人所在位置注入 system prompt |
 | `assets/r1/` | R1 的 MuJoCo 模型（宇树 BSD-3，见目录内 `LICENSE`）：`scene_sim.xml` 场景（地板、灯光）include `R1_sim.xml`（R1 本体：官方 unitree_mujoco 模型 + 可动的头部关节，共 31 个执行器），网格在 `meshes/` |
-| `robot_view/` | R1 的 MuJoCo 网页 3D 视图（搭建中，目前只有模型层）：`config.py` 模型路径 / 真机电机槽位布局，`model.py` `load_r1()` 加载模型并建立"电机槽位 → 关节 → qpos 地址"对应表（加载时核对布局），`R1Model` 按槽位读写关节角 |
+| `robot_view/` | R1 的 MuJoCo 网页 3D 视图（搭建中；`.venv/bin/python -m robot_view` 后打开 http://127.0.0.1:8010/ ，目前只显示一台静止的 R1，摆成真机站立姿势）：`config.py` 模型路径 / 真机电机槽位布局 / 默认站姿 `STAND_POSE` / 监听地址，`model.py` `load_r1()` 加载模型并建立"电机槽位 → 关节 → qpos 地址"对应表（加载时核对布局），`R1Model` 按槽位读写关节角；`scene_export.py` 把模型翻译成浏览器能画的 JSON + 网格二进制；`server.py` FastAPI 服务（`/api/scene`、`/api/mesh/<i>`）；`__main__.py` 入口；`static/` 前端（three.js r170 放在 `static/vendor/`，MIT） |
 | `check_api.py` | Gemini 连通性检查 |
 | `check_r1_mic.py` | R1 麦克风链路检查：DDS 话题列表 + 组播音频 + ASR 文字 |
 | `check_mujoco_model.py` | MuJoCo 模型检查（不连机器人）：加载 R1 模型，打印槽位表，断言槽位布局与真机一致、按槽位读写关节角正确 |
