@@ -1,4 +1,4 @@
-"""快速检查：Gemini 后端（Vertex / API Key）能否正常调用。"""
+"""快速检查：Gemini 后端（Vertex / API Key）能否正常调用。用法: .venv/bin/python -m checks.check_api（在仓库根目录）"""
 import os
 from dotenv import load_dotenv
 from gemini_client import make_client, model_name

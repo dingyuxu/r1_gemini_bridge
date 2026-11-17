@@ -1,0 +1,10 @@
+"""
+检查脚本：手动运行、确认某条链路通不通 / 某个模块对不对。运行时代码（voice_chat.py、robot_view）不 import 这里的任何东西，
+删掉也不影响功能。
+
+在仓库根目录用 -m 运行（这样脚本里 import ingestion / robot_view / gemini_client 才找得到）：
+    .venv/bin/python -m checks.check_api            Gemini 连通性（会真的调一次 Gemini API）
+    .venv/bin/python -m checks.check_r1_mic         R1 麦克风链路（要连真机：DDS 话题、组播音频、ASR 文字，只读）
+    .venv/bin/python -m checks.check_mujoco_model   R1 模型和槽位表（离线）
+    .venv/bin/python -m checks.check_sim            本地仿真能否站稳（离线）
+"""

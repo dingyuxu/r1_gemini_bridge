@@ -2,7 +2,7 @@
   1) 列出所有在线 DDS 话题（确认机器人在线、voice/videohub 服务存在）
   2) 监听 UDP 组播 239.168.123.161:5555 原始音频（R1_MIC=pcm 用；需麦克风处于唤醒模式）
   3) 订阅内置 ASR 结果话题 rt/audio_msg（R1_MIC=dds 用）
-用法: .venv/bin/python check_r1_mic.py [每步监听秒数，默认 10]
+用法: .venv/bin/python -m checks.check_r1_mic [每步监听秒数，默认 10]（在仓库根目录）
 对着机器人说几句话，第 2 步应看到持续的包计数，第 3 步应看到识别出的文字。
 """
 import json

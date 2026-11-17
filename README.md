@@ -20,7 +20,7 @@ cp .env.example .env
 | 登录 | `gcloud auth application-default login` | 无 |
 | 可用模型 | `gemini-live-2.5-flash` | `gemini-live-2.5-flash-preview` 等 Live 音频模型 |
 
-用 `GEMINI_MODEL=` 指定模型。验证连通性：`.venv/bin/python check_api.py`。
+用 `GEMINI_MODEL=` 指定模型。验证连通性：`.venv/bin/python -m checks.check_api`。
 
 ### 宇树 SDK（连真机的麦克风/扬声器/相机需要）
 
@@ -59,7 +59,7 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 
 1. 网线连接 R1（或同一 Wi‑Fi），确认能 `ping 192.168.123.161`（以实际 IP 为准）
 2. `.env` 改成 `ROBOT_IFACE=en7`（用 `ifconfig` 找到连 R1 的网卡）
-3. 先用 `.venv/bin/python check_r1_mic.py` 走一遍：列 DDS 话题 → 监听组播音频 → 订阅 ASR 文字，最后会建议 `R1_MIC` 该填什么
+3. 先用 `.venv/bin/python -m checks.check_r1_mic` 走一遍：列 DDS 话题 → 监听组播音频 → 订阅 ASR 文字，最后会建议 `R1_MIC` 该填什么
 4. `.env` 设 `DEVICE=r1`（及 `R1_MIC`），运行 `.venv/bin/python voice_chat.py`，对着机器人说话
 
 ## 文件说明
@@ -80,7 +80,10 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `model_output/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
 | `location.py` | 把机器人所在位置注入 system prompt |
 | `assets/r1/` | R1 的 MuJoCo 模型（宇树 BSD-3，见目录内 `LICENSE`）：`scene_sim.xml` 场景（地板、灯光）include `R1_sim.xml`（R1 本体：官方 unitree_mujoco 模型 + 可动的头部关节，共 31 个执行器），网格在 `meshes/` |
-| `robot_view/` | R1 的 MuJoCo 网页 3D 视图（搭建中；`.venv/bin/python -m robot_view` 后打开 http://127.0.0.1:8010/ ，目前只显示一台静止的 R1，摆成真机站立姿势）：`config.py` 模型路径 / 真机电机槽位布局 / 默认站姿 `STAND_POSE` / 监听地址，`model.py` `load_r1()` 加载模型并建立"电机槽位 → 关节 → qpos 地址"对应表（加载时核对布局），`R1Model` 按槽位读写关节角；`scene_export.py` 把模型翻译成浏览器能画的 JSON + 网格二进制；`server.py` FastAPI 服务（`/api/scene`、`/api/mesh/<i>`）；`__main__.py` 入口；`static/` 前端（three.js r170 放在 `static/vendor/`，MIT） |
-| `check_api.py` | Gemini 连通性检查 |
-| `check_r1_mic.py` | R1 麦克风链路检查：DDS 话题列表 + 组播音频 + ASR 文字 |
-| `check_mujoco_model.py` | MuJoCo 模型检查（不连机器人）：加载 R1 模型，打印槽位表，断言槽位布局与真机一致、按槽位读写关节角正确 |
+| `robot_view/` | R1 的 MuJoCo 网页 3D 视图（搭建中；`.venv/bin/python -m robot_view` 后打开 http://127.0.0.1:8010/ ）。`DEVICE=mac` 本地仿真：物理线程实时跑，运控替身让 R1 站着（FSM 811 的简化版）；`DEVICE=r1` 数字孪生还没做，暂时显示静止站姿。包顶层是两种模式共用的：`config.py` 模型路径 / 真机电机槽位布局 / 默认站姿 `STAND_POSE` / 监听地址 / 推流帧率，`model.py` `load_r1()` 加载模型并建立"电机槽位 → 关节 → qpos 地址"对应表（加载时核对布局），`R1Model` 按槽位读写关节角；`pose.py` 摆成站姿并贴地；`scene_export.py` 把模型翻译成浏览器能画的 JSON + 网格二进制，取各 body 位姿；`server.py` FastAPI 服务（`/api/scene`、`/api/mesh/<i>`、WebSocket `/ws` 推位姿）；`__main__.py` 入口，按 `DEVICE` 选位姿来源；`static/` 前端（three.js r170 放在 `static/vendor/`，MIT） |
+| `robot_view/sim/` | 本地仿真专用：`config.py` 物理步长 / PD 增益 / 扶正力矩参数，`stand_in.py` `StandIn` 运控替身（26 个关节 PD 拉向站姿 + 骨盆虚拟扶正力矩），`simulator.py` `Simulator` 物理线程（每 2 ms `mj_step`，按真实时间节奏）+ `frame()` 给网页取最新一帧 |
+| `checks/` | 检查脚本，手动运行，运行时代码不依赖它们；在仓库根目录用 `.venv/bin/python -m checks.<脚本名>` 运行 |
+| `checks/check_api.py` | Gemini 连通性检查（会真的调一次 API） |
+| `checks/check_r1_mic.py` | R1 麦克风链路检查（连真机、只读）：DDS 话题列表 + 组播音频 + ASR 文字 |
+| `checks/check_mujoco_model.py` | MuJoCo 模型检查（离线）：加载 R1 模型，打印槽位表，断言槽位布局与真机一致、按槽位读写关节角正确 |
+| `checks/check_sim.py` | 本地仿真检查（离线，不开网页）：对照组电机不出力应瘫倒；运控替身跑 10 s 应站稳（倾斜 / 下沉 / 漂移 / 关节误差）；计算速度够实时 |

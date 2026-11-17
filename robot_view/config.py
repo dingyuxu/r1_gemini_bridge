@@ -44,3 +44,6 @@ STAND_POSE: dict[int, float] = {
 HOST = "127.0.0.1"
 # 8000 被参考项目占着，这里用 8010
 PORT = 8010
+
+# 通过 WebSocket 给网页推送位姿的频率（帧/秒）。物理是 500 Hz，但屏幕刷新约 60 Hz，30 帧/秒看起来已经流畅
+STREAM_HZ = 30

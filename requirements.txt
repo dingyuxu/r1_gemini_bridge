@@ -3,7 +3,7 @@ opencv-python>=4.9
 sounddevice>=0.4.6
 numpy>=1.26
 python-dotenv>=1.0
-# MuJoCo：robot_view 加载 R1 模型用。固定 3.15.x —— 模型加载和槽位表是在 3.15.0 上验证的（check_mujoco_model.py）
+# MuJoCo：robot_view 加载 R1 模型用。固定 3.15.x —— 模型加载和槽位表是在 3.15.0 上验证的（checks/check_mujoco_model.py）
 mujoco==3.15.*
 # robot_view 网页服务（python -m robot_view）
 fastapi>=0.110

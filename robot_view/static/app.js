@@ -1,9 +1,10 @@
-// R1 robot_view 前端（最小版：静止的一帧）
+// R1 robot_view 前端
 //
-// 1. GET /api/scene       body / 几何体 / 网格清单 + 一帧各 body 的世界位姿
+// 1. GET /api/scene       body / 几何体 / 网格清单 + 当前一帧各 body 的世界位姿 + 模式
 // 2. GET /api/mesh/<i>    每个网格的顶点和三角形（二进制，格式见 robot_view/scene_export.py）
-// 3. 每个 body 建一个 THREE.Group，几何体按"相对 body 的偏移"挂进去；
-//    再把每个 Group 放到该 body 的世界位姿上。浏览器不做运动学，位姿全由 MuJoCo 算好给过来。
+// 3. 每个 body 建一个 THREE.Group，几何体按"相对 body 的偏移"挂进去
+// 4. WS /ws               服务每秒推约 30 帧 {t, rtf, xpos, xquat}；每次渲染把各 Group 放到最新一帧的位姿上。
+//    浏览器不做运动学，位姿全由 MuJoCo 算好给过来（仿真模式下是物理线程 mj_step 的结果）
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
@@ -128,24 +129,56 @@ async function buildScene() {
     shown++;
   }
 
-  // 把每个 body 放到 MuJoCo 算好的世界位姿上（这一帧之后不再变）
-  const { xpos, xquat } = info.poses;
-  groups.forEach((grp, b) => {
-    grp.position.set(xpos[3 * b], xpos[3 * b + 1], xpos[3 * b + 2]);
-    grp.quaternion.set(xquat[4 * b + 1], xquat[4 * b + 2], xquat[4 * b + 3], xquat[4 * b]);
-  });
+  // 先用 /api/scene 里带的那一帧摆好，页面一打开就有东西；之后由 WebSocket 推来的帧不断更新
+  S.groups = groups;
+  S.info = info;
+  S.latest = info.poses;
+  S.label = `${info.model} · 画了 ${shown} 个几何体`;
+  window.__robotView = { bodies: info.nbody, meshes: geos.length, shown, mode: info.mode };   // 给自动检查用
+}
 
-  $('#info').textContent = `${info.model} · ${info.nbody} 个 body · 画了 ${shown} 个几何体 · 静止站立姿势`;
-  window.__robotView = { bodies: info.nbody, meshes: geos.length, shown };   // 给自动检查用
+// ---------------------------------------------------------------- 每帧位姿
+const S = { groups: null, info: null, latest: null, label: '', frames: 0, ws: 'connecting' };
+const MODE_TEXT = { sim: '本地仿真', static: '静态（孪生未接入）' };
+
+// 把每个 body 的 Group 放到 MuJoCo 算好的世界位姿上。浏览器不做运动学
+function applyPoses(p) {
+  const { xpos, xquat } = p;
+  S.groups.forEach((grp, b) => {
+    grp.position.set(xpos[3 * b], xpos[3 * b + 1], xpos[3 * b + 2]);
+    grp.quaternion.set(xquat[4 * b + 1], xquat[4 * b + 2], xquat[4 * b + 3], xquat[4 * b]); // (w,x,y,z) → (x,y,z,w)
+  });
+}
+
+function connect() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  ws.onopen = () => { S.ws = 'ok'; };
+  ws.onmessage = (ev) => { S.latest = JSON.parse(ev.data); S.frames++; };
+  ws.onclose = () => { S.ws = 'closed'; setTimeout(connect, 1000); };   // 服务重启后自动重连
+}
+
+function updateLabel() {
+  const p = S.latest;
+  const parts = [MODE_TEXT[S.info.mode] || S.info.mode, S.label];
+  if (S.info.mode === 'sim') parts.push(`仿真时间 ${p.t.toFixed(1)} s · 实时率 ${p.rtf.toFixed(2)}`);
+  if (S.ws !== 'ok') parts.push('⚠ 与服务断开，重连中…');
+  $('#info').textContent = parts.join(' · ');
+  window.__robotView.frames = S.frames;
+  window.__robotView.t = p.t;
 }
 
 function animate() {
   requestAnimationFrame(animate);
+  if (S.latest) applyPoses(S.latest);
   controls.update();
   renderer.render(scene3, camera);
 }
 
-buildScene().then(animate).catch((e) => {
+buildScene().then(() => {
+  connect();
+  animate();
+  setInterval(updateLabel, 250);
+}).catch((e) => {
   $('#info').textContent = '加载失败: ' + e.message;
   console.error(e);
 });
