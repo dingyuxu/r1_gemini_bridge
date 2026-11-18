@@ -6,10 +6,13 @@
     --mode both     两个都建 = robot_view DEVICE=r1 启动时做的全部 DDS 动作
 
 任何模式都**不会调用 Write()**，不发 rt/lowcmd，不调 RPC。
-不依赖 robot_view，Python 3.10 也能跑，所以可以分别用两个环境跑同一个脚本做对比：
+不依赖 robot_view，Python 3.10 也能跑，所以可以分别用不同环境跑同一个脚本做对比：
 
-    本项目（cyclonedds 11.0.1）:  .venv/bin/python -m checks.probe_dds --mode reader --iface en7
-    原项目（cyclonedds 0.10.2）:  /Users/dingyuxu/unitree_mojoco/.venv/bin/python checks/probe_dds.py --mode writer --iface en7
+    本项目 .venv:              .venv/bin/python -m checks.probe_dds --mode reader --iface en7
+    其他环境（如原项目 .venv）: /Users/dingyuxu/unitree_mojoco/.venv/bin/python checks/probe_dds.py --mode writer --iface en7
+
+2026-11-18 的对照结果：cyclonedds 0.10.2 → lowstate ~1 kHz、机器人不倒；cyclonedds 11.0.1 只订阅 rt/lowstate →
+一帧收不到、R1 全身零力矩瘫倒。因此本项目固定用 Python 3.10 + cyclonedds==0.10.2（见 requirements.txt）。
 
 Ctrl-C 或到 --seconds 后退出。
 """

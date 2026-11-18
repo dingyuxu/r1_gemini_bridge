@@ -1,15 +1,18 @@
 google-genai>=1.30.0
 opencv-python>=4.9
 sounddevice>=0.4.6
-numpy>=1.26
+# numpy 2.3 起不再支持 Python 3.10（会退回源码编译）；本项目固定用 Python 3.10，见下面 cyclonedds 的说明
+numpy>=1.26,<2.3
 python-dotenv>=1.0
 # MuJoCo：robot_view 加载 R1 模型用。固定 3.15.x —— 模型加载和槽位表是在 3.15.0 上验证的（checks/check_mujoco_model.py）
 mujoco==3.15.*
 # robot_view 网页服务（python -m robot_view）
 fastapi>=0.110
 uvicorn>=0.27
-# 机器人 SDK（Mac 上可先不装，程序会自动进入 SIM 仿真模式）
-# unitree_sdk2py 需从源码安装：
-#   git clone https://github.com/unitreerobotics/unitree_sdk2_python && cd unitree_sdk2_python && pip install -e .
+# 机器人 DDS：必须是 0.10.2（宇树官方 SDK 指定的版本，机器人自己的运控也是 0.10 系列），因此 Python 只能用 3.10
+# （0.10.2 没有 3.11+ 的安装包）。实测 cyclonedds 11.0.1 订阅真机 rt/lowstate 时：收不到数据，且 R1 运控当场
+# 全身零力矩瘫倒（2026-11-18，checks/probe_dds.py 对照实验：0.10.2 正常 ~1 kHz、不倒；11.0.1 只订阅就倒）。
+cyclonedds==0.10.2
+# 机器人 SDK：unitree_sdk2py 在 git 子模块 unitree_sdk2_python/ 里，用 ./setup_sdk.sh 安装（官方原版，不打补丁）
 # 可选：macOS Wi-Fi 定位（location.py），Jetson 上不装
 # pyobjc-framework-CoreLocation

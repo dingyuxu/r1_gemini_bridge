@@ -7,10 +7,12 @@ R1 麦克风有两条路：组播原始音频流（默认，Gemini 自己做识�
 
 ```bash
 cd r1_gemini_bridge
-python3.12 -m venv .venv          # 需要 Python >= 3.10
+python3.10 -m venv .venv          # 必须是 Python 3.10（cyclonedds==0.10.2 的要求，见下面"宇树 SDK"）
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
 ```
+
+没有 `python3.10` 的话：`uv python install 3.10` 后用 `uv venv .venv --python 3.10`，或 `brew install python@3.10`。
 
 ### 选择 Gemini 后端（二选一）
 
@@ -24,12 +26,17 @@ cp .env.example .env
 
 ### 宇树 SDK（连真机的麦克风/扬声器/相机需要）
 
-SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
-并需要一个小补丁（`patches/`，把 `Request_/Response_.binary` 从 `uint8` 改成 `byte`，否则 `PlayStream` 推音频会极慢）：
+SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不打补丁：
 
 ```bash
-./setup_sdk.sh      # = git submodule update --init + 打补丁 + pip install -e
+./setup_sdk.sh      # = git submodule update --init + pip install --no-deps -e
 ```
+
+> **DDS 版本必须是 `cyclonedds==0.10.2`（所以 Python 必须是 3.10）。** 这是宇树官方 SDK 指定的版本，
+> 机器人自己的运控也是 0.10 系列。实测用 cyclonedds 11.0.1 订阅真机 `rt/lowstate` 时一帧都收不到，
+> 而且 R1 当场全身零力矩瘫倒（`checks/probe_dds.py` 对照实验：0.10.2 正常约 1 kHz、不倒；11.0.1 只订阅就倒）。
+> 旧的 `patches/unitree_sdk2_python_r1_binary_byte.patch`（`uint8` → `byte`）只适用于 cyclonedds 11，
+> 0.10.2 下打了会导致 SDK 无法 import，`setup_sdk.sh` 现在会自动撤掉它。
 
 克隆本仓库时建议直接 `git clone --recurse-submodules <repo>`。
 
@@ -91,3 +98,4 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，
 | `checks/check_sim.py` | 本地仿真检查（离线，不开网页）：对照组电机不出力应瘫倒；运控替身跑 10 s 应站稳（倾斜 / 下沉 / 漂移 / 关节误差）；计算速度够实时 |
 | `checks/check_actions.py` | 动作下发检查（离线）：look 规划（帧数、限位与速度）、报文格式（完整 `LowCmd_`、float32、用 unitree_sdk2py 序列化往返一致、官方接管 / 释放要求）、存盘与审核（不确认不发、发出的 = 计划文件 = 发送记录、拒绝 / 审核关、文件被改或姿势变了拒发、中止时平滑释放、孪生模式只存不发）、仿真执行（头跟上并回正、身体不晃）、接收端超时 |
 | `checks/check_twin.py` | 真机链路检查（不需要真机）：自己扮演假机器人，在回环网卡 lo0 / DDS 域 1 上收发 `rt/lowstate`、`rt/arm_sdk`；验证订阅、孪生回显、发出的每条 `LowCmd_` = 计划文件 = 发送记录、断线 / 电机报错 / 跟踪误差时中止并平滑释放 |
+| `checks/probe_dds.py` | 真机 DDS 排查（连真机）：一次只建一种 DDS 实体（`--mode reader` 只订阅 `rt/lowstate` / `writer` 只建 `rt/arm_sdk` writer / `both`），从不调用 `Write()`，每秒打印 lowstate 频率；不依赖 robot_view，可用不同环境跑同一脚本做对比（就是靠它定位出 cyclonedds 11 会让 R1 零力矩） |
