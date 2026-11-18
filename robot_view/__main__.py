@@ -1,25 +1,28 @@
 """
 入口：.venv/bin/python -m robot_view，然后浏览器打开 http://127.0.0.1:8010/
 
-按 .env 里唯一的开关 DEVICE 决定画面上的关节状态从哪来（同一时间只有一种模式生效）：
+按 .env 里唯一的开关 DEVICE 决定画面上的关节状态从哪来、动作发给谁（同一时间只有一种模式生效）：
 
     DEVICE=mac  本地仿真：后台物理线程每 2 ms mj_step 一次，运控替身（sim/stand_in.py）让 R1 像真机在 FSM 811
-                下那样站着；网页通过 WebSocket 每秒收约 30 帧位姿，画面是"活的"
-    DEVICE=r1   数字孪生：读真机状态还没做（以后放 twin/），暂时显示一帧静止站姿，不跑物理
+                下那样站着；动作报文发给仿真
+    DEVICE=r1   数字孪生（连着真机）：订阅真机 rt/lowstate 回显姿态，不跑物理（twin/robot.py）；
+                动作报文发布到真机 rt/arm_sdk（twin/sender.py），发送前和发送中做安全检查
 
-两种模式都有动作审核页面 /review（actions/，共用）：生成 look 计划 → 存盘 →（审核）→ 发送。
-区别只在"发给谁"：mac 发给仿真；r1 不发送（对真机只读），只能生成、存盘、查看。
+两种模式都有动作审核页面 /review（actions/，共用）：生成 look 计划 → 存盘 →（审核）→ 发送；网页 WebSocket 每秒约 30 帧位姿。
 
     load_r1()                 assets/r1/scene_sim.xml → MjModel + 槽位表（model.py）
        │
     mac: Simulator            place_standing（站姿 + 贴地）→ 物理线程开始跑（sim/simulator.py）
-    r1 : place_standing       只摆一次姿势，get_frame 永远返回这一帧（pose.py）
+    r1 : R1StateSource        订阅 rt/lowstate（twin/state.py）
+         ArmSdkPublisher      发布 rt/arm_sdk（twin/sender.py）
+         TwinRobot            实测关节角 → 3D 姿态；动作的起始姿势和安全检查（twin/robot.py）
        │
-    ActionManager             deliver / get_joint_angles 按模式不同（actions/manager.py）
+    ActionManager             deliver / get_joint_angles / check_safe 按模式不同（actions/manager.py）
        │
     create_app(get_frame)     HTTP + WebSocket 服务（server.py）+ 审核接口，监听 ROBOT_VIEW_HOST:ROBOT_VIEW_PORT
 
-是独立进程，可以和 voice_chat.py 同时开；不连机器人，不发任何 DDS。
+是独立进程，可以和 voice_chat.py 同时开。DEVICE=r1 时用 .env 的 ROBOT_IFACE 连真机（和 voice_chat.py 一样）；
+真机上只发布 rt/arm_sdk 这一个话题，不发 rt/lowcmd，不调用 LocoClient / MotionSwitcher 等 RPC。
 """
 from __future__ import annotations
 
@@ -27,7 +30,6 @@ import logging
 import os
 from pathlib import Path
 
-import mujoco
 import uvicorn
 from dotenv import load_dotenv
 
@@ -36,8 +38,7 @@ from .actions.arm_sdk import ARM_SDK_SLOTS
 from .actions.manager import ActionManager
 from .actions.review_api import build_review_router
 from .model import load_r1
-from .pose import place_standing
-from .scene_export import body_poses, export_scene
+from .scene_export import export_scene
 from .server import create_app
 
 log = logging.getLogger("robot_view")
@@ -58,30 +59,36 @@ def main() -> None:
     m = r1.model
     log.info("模型已加载：%s（body %d / 几何体 %d / 网格 %d）", config.SCENE_XML.name, m.nbody, m.ngeom, m.nmesh)
 
-    sim = None
+    sim = state = sender = None
     if device == "mac":
         from .sim.simulator import Simulator     # 只有仿真模式才需要
         sim = Simulator(r1)
         sim.start()
         get_frame, mode = sim.frame, "sim"
         # 动作：起始姿势读仿真实测，报文交给仿真里的运控替身
-        deliver, get_joint_angles = sim.receive_arm_sdk, sim.joint_angles
+        deliver, get_joint_angles, check_safe = sim.receive_arm_sdk, sim.joint_angles, None
         target, pose_source = "本地仿真", "仿真实测"
         log.info("DEVICE=mac：本地仿真，运控替身保持站立（FSM 811 的简化版）")
     else:
-        data = mujoco.MjData(m)
-        place_standing(r1, data)
-        static_frame = {"t": 0.0, "rtf": 0.0, **body_poses(data)}
-        get_frame, mode = (lambda: static_frame), "static"
-        # 动作：能生成、存盘、审核，但不发送（对真机只读）；真机状态没接入前，起始姿势先用静态站姿
-        static_q = r1.read_joint_angles(data)
-        deliver, get_joint_angles = None, (lambda: static_q.copy())
-        target, pose_source = "真机（未启用：对真机只读）", "静态站姿（真机 rt/lowstate 尚未接入）"
-        log.warning("DEVICE=r1：数字孪生（读真机状态）还没做，先显示静止站姿；要看本地仿真请设 DEVICE=mac")
+        from .twin.robot import TwinRobot          # 只有孪生模式才需要（依赖 unitree_sdk2py）
+        from .twin.sender import ArmSdkPublisher
+        from .twin.state import R1StateSource
+        iface = os.getenv("ROBOT_IFACE", "eth0")
+        state = R1StateSource(iface)
+        state.start()
+        sender = ArmSdkPublisher(iface)
+        sender.start()
+        twin = TwinRobot(r1, state, sender)
+        get_frame, mode = twin.get_frame, "twin"
+        # 动作：起始姿势读真机实测，报文发布到真机 rt/arm_sdk，发送前 / 发送中做安全检查
+        deliver, get_joint_angles, check_safe = sender.send, twin.joint_angles, twin.check_safe
+        target, pose_source = f"真机 R1（rt/arm_sdk @ {iface}）", "真机实测（rt/lowstate）"
+        log.warning("DEVICE=r1：数字孪生，网卡 %s；动作会发布到真机 rt/arm_sdk", iface)
 
     actions = ActionManager(deliver=deliver, get_joint_angles=get_joint_angles,
                             joint_names={s: r1.slots[s].actuator for s in ARM_SDK_SLOTS},
-                            target=target, pose_source=pose_source)
+                            target=target, pose_source=pose_source,
+                            check_safe=check_safe, real_robot=(device == "r1"))
     log.info("动作审核页面 http://%s:%d/review（发送目标：%s；下发前人工审核：%s；计划文件存于 %s）",
              host, port, target, "开" if actions.review else "关", actions.plan_dir)
 
@@ -91,9 +98,13 @@ def main() -> None:
     try:
         uvicorn.run(app, host=host, port=port, log_level="warning")
     finally:
-        actions.shutdown()      # 正在发送的话先平滑释放（需要仿真还在跑），再停物理线程
+        actions.shutdown()      # 正在发送的话先平滑释放（仿真 / 真机连接都还在），再关掉
         if sim:
             sim.stop()
+        if sender:
+            sender.stop()
+        if state:
+            state.stop()
 
 
 if __name__ == "__main__":

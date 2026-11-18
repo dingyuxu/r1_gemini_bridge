@@ -139,7 +139,7 @@ async function buildScene() {
 
 // ---------------------------------------------------------------- 每帧位姿
 const S = { groups: null, info: null, latest: null, label: '', frames: 0, ws: 'connecting' };
-const MODE_TEXT = { sim: '本地仿真', static: '静态（孪生未接入）' };
+const MODE_TEXT = { sim: '本地仿真', twin: '数字孪生（真机实测）' };
 
 // 把每个 body 的 Group 放到 MuJoCo 算好的世界位姿上。浏览器不做运动学
 function applyPoses(p) {
@@ -163,6 +163,11 @@ function updateLabel() {
   if (S.info.mode === 'sim') {
     parts.push(`仿真时间 ${p.t.toFixed(1)} s · 实时率 ${p.rtf.toFixed(2)}`);
     if (p.arm_w > 0) parts.push(`arm_sdk 权重 ${p.arm_w.toFixed(2)}（正在执行动作）`);
+  }
+  if (S.info.mode === 'twin') {
+    parts.push(p.connected ? `rt/lowstate ${p.lowstate_hz.toFixed(0)} Hz`
+      : `⚠ 没收到新的 rt/lowstate（${p.lowstate_age == null ? '从没收到' : p.lowstate_age.toFixed(1) + ' s'}），画面不是真机当前姿态`);
+    if (p.arm_w > 0) parts.push(`已发到真机的 arm_sdk 权重 ${p.arm_w.toFixed(2)}`);
   }
   if (S.ws !== 'ok') parts.push('⚠ 与服务断开，重连中…');
   $('#info').textContent = parts.join(' · ');

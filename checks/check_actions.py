@@ -87,8 +87,8 @@ msgs = [f["msg"] for f in fr]
 check("每帧 msg 恰好是 LowCmd_ 的 5 个字段，motor_cmd 35 个，每个是 MotorCmd_ 的 7 个字段",
       all(set(m) == {"mode_pr", "mode_machine", "motor_cmd", "reserve", "crc"} and len(m["motor_cmd"]) == NUM_MOTOR_CMD
           and all(set(mc) == {"mode", "q", "dq", "tau", "kp", "kd", "reserve"} for mc in m["motor_cmd"]) for m in msgs))
-check("照原项目填法：35 个槽位 mode 都是 1；mode_machine / reserve / crc 全 0",
-      all(all(mc["mode"] == 1 and mc["reserve"] == 0 for mc in m["motor_cmd"])
+check(f"35 个槽位 mode 都是 config.ARM_SDK_MOTOR_MODE（{c.ARM_SDK_MOTOR_MODE}）；mode_machine / reserve / crc 全 0",
+      all(all(mc["mode"] == c.ARM_SDK_MOTOR_MODE and mc["reserve"] == 0 for mc in m["motor_cmd"])
           and m["mode_machine"] == 0 and m["reserve"] == [0, 0, 0, 0] and m["crc"] == 0 for m in msgs))
 check("13 个 arm_sdk 槽位：kp/kd = 官方表，dq = tau = 0；其余 22 个槽位 q/dq/tau/kp/kd 全 0",
       all(all((m["motor_cmd"][s]["kp"], m["motor_cmd"][s]["kd"]) == c.ARM_SDK_GAINS[s]

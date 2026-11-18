@@ -6,7 +6,7 @@
     POST /api/actions/review          {"enabled": true|false}       切换"下发前人工审核"（只对本次运行有效）
     POST /api/actions/look            {"yaw_deg", "pitch_deg", "move_s", "hold_s"}   生成 look 计划并存盘
     GET  /api/actions/<编号>           一个计划的全部内容（从计划文件读）
-    POST /api/actions/<编号>/approve   确认发送（孪生模式下发送目标未启用，返回 409）
+    POST /api/actions/<编号>/approve   确认发送（仿真：发给仿真；孪生：发到真机 rt/arm_sdk）
     POST /api/actions/<编号>/reject    拒绝
     POST /api/actions/abort           中止正在发送的计划
 

@@ -25,7 +25,7 @@ rt/arm_sdk 报文：上半身动作"一帧"长什么样。规划（look.py）按
     }
 
 各字段怎么填，照原项目的发布端（r1_sim/robot/real_robot.py、sim/sdk2_bridge.py 的 publish_arm_sdk）：
-    - 35 个槽位的 mode 都是 1（原项目建消息时 for mc in msg.motor_cmd: mc.mode = 1）
+    - 35 个槽位的 mode = config.ARM_SDK_MOTOR_MODE（现在是 1，照原项目：建消息时 for mc in msg.motor_cmd: mc.mode = 1）
     - 13 个 arm_sdk 槽位：q = 目标角，kp / kd = config.ARM_SDK_GAINS，dq = tau = 0
     - 其余 22 个槽位：q / dq / tau / kp / kd 全 0（arm_sdk 只认 13 个关节，其余被忽略）
     - mode_pr = round(权重 × 100)；mode_machine、reserve、crc 都是 0（R1 的 ArmSdk 不计算 CRC）
@@ -73,7 +73,8 @@ def make_lowcmd(weight: float, q_by_slot: dict[int, float]) -> dict:
             q = q_by_slot[slot]
         else:
             q = kp = kd = 0.0
-        motor_cmd.append({"mode": 1, "q": f32(q), "dq": 0.0, "tau": 0.0, "kp": f32(kp), "kd": f32(kd), "reserve": 0})
+        motor_cmd.append({"mode": config.ARM_SDK_MOTOR_MODE, "q": f32(q), "dq": 0.0, "tau": 0.0,
+                          "kp": f32(kp), "kd": f32(kd), "reserve": 0})
     return {
         "mode_pr": int(max(0, min(100, round(weight * 100)))),
         "mode_machine": 0,

@@ -8,4 +8,5 @@
     .venv/bin/python -m checks.check_mujoco_model   R1 模型和槽位表（离线）
     .venv/bin/python -m checks.check_sim            本地仿真能否站稳（离线）
     .venv/bin/python -m checks.check_actions        动作下发：规划 / 存盘 / 审核 / 发送 / 仿真执行（离线）
+    .venv/bin/python -m checks.check_twin           真机链路：假机器人回环测试（lo0、DDS 域 1，不碰真机）
 """

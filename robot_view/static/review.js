@@ -35,8 +35,9 @@ async function poll() {
   $('#plan-dir').textContent = st.plan_dir;
   const chip = $('#target-chip');
   chip.textContent = `发送目标：${st.target}`;
-  chip.className = 'badge ' + (st.can_send ? 's-sending' : 's-failed');
+  chip.className = 'badge ' + (st.real_robot ? 's-failed' : st.can_send ? 's-sending' : 's-rejected');
   chip.title = st.can_send ? '' : '这个模式下可以生成、存盘、查看计划，但不会发送任何报文';
+  $('#real-banner').hidden = !st.real_robot;
   const sp = st.sending != null ? st.plans.find((p) => p.id === st.sending) : null;
   $('#sending-chip').textContent = sp ? `▶ 发送中 #${sp.id}：${sp.sent}/${sp.n_frames} 帧` : '空闲';
   renderList();
@@ -127,6 +128,7 @@ function renderStatus() {
   const canSend = !S.status || S.status.can_send;
   $('#approve').disabled = !canSend || s.status !== 'pending' || (S.status && S.status.sending != null);
   $('#approve').title = canSend ? '' : `发送目标未启用（${S.status.target}）：只能查看，不能发送`;
+  $('#approve').textContent = S.status && S.status.real_robot ? '确认无误，发送到真机' : '确认无误，开始发送';
   $('#reject').disabled = s.status !== 'pending';
   $('#abort').disabled = s.status !== 'sending';
   $('#prog').value = s.sent;

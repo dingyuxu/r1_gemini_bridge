@@ -22,7 +22,9 @@
 
 发给谁（deliver）：
     DEVICE=mac  Simulator.receive_arm_sdk —— 交给仿真里的运控替身，相当于往 rt/arm_sdk 发布一条 LowCmd_
-    DEVICE=r1   None —— 不发送。对真机只读：可以生成、存盘、审核，但"确认发送"会被拒绝（409）
+    DEVICE=r1   ArmSdkPublisher.send —— 发布到真机的 rt/arm_sdk（unitree_hg LowCmd_）；
+                同时传入 check_safe = TwinRobot.check_safe，发送前和每帧都检查真机状态，有问题立即中止并平滑释放
+    deliver=None 时不能发送：可以生成、存盘、审核，但"确认发送"会被拒绝（409）
 
 同一时间只发一个计划。审核开关 review 可以在页面上随时切换，只对本次运行有效。
 """
@@ -74,16 +76,21 @@ def sent_log_path(plan_file: Path) -> Path:
 class ActionManager:
     def __init__(self, deliver: Optional[Callable[[dict], None]], get_joint_angles: Callable[[], np.ndarray],
                  joint_names: dict[int, str], target: str, pose_source: str, plan_dir: Path = config.PLAN_DIR,
-                 review: bool = config.REVIEW_BEFORE_SEND, frame_period: float = 1.0 / config.FRAME_HZ):
+                 review: bool = config.REVIEW_BEFORE_SEND, frame_period: float = 1.0 / config.FRAME_HZ,
+                 check_safe: Optional[Callable[[], Optional[str]]] = None, real_robot: bool = False):
         """
-        deliver          : 发出一帧报文；None = 不能发送（孪生模式，对真机只读）
-        get_joint_angles : 读此刻的关节角，35 个槽位
+        deliver          : 发出一条 LowCmd_；None = 不能发送
+        get_joint_angles : 读此刻的关节角，35 个槽位；读不到时抛异常（比如真机状态断了）
         target           : 发送目标的说明，显示在审核页面上，如 "本地仿真"
         pose_source      : 起始姿势从哪来的说明，写进计划文件，如 "仿真实测"
         frame_period     : 两帧之间隔多久（秒）；检查脚本可以传 0，不等待、一口气发完
+        check_safe       : 发送前和发送中每帧调用一次；返回字符串 = 有问题，立刻中止并平滑释放（真机用）
+        real_robot       : 发送目标是不是真机（审核页面据此显示醒目提示）
         """
         self._deliver = deliver
         self._get_q = get_joint_angles
+        self._check_safe = check_safe
+        self.real_robot = real_robot
         self._names = joint_names
         self.target = target
         self.pose_source = pose_source
@@ -101,13 +108,19 @@ class ActionManager:
     def can_send(self) -> bool:
         return self._deliver is not None
 
+    def _read_q(self) -> np.ndarray:
+        try:
+            return self._get_q()
+        except Exception as e:  # noqa: BLE001
+            raise ActionError(f"读不到当前关节角：{e}") from None
+
     # ---------------------------------------------------------------- 查询
     def status(self) -> dict:
         with self._lock:
             plans = [dict(p) for p in sorted(self._plans.values(), key=lambda p: -p["id"])]
             return {"review": self.review, "sending": self._sending, "plan_dir": str(self.plan_dir),
                     "frame_hz": config.FRAME_HZ, "target": self.target, "can_send": self.can_send,
-                    "pose_source": self.pose_source, "plans": plans}
+                    "real_robot": self.real_robot, "pose_source": self.pose_source, "plans": plans}
 
     def load(self, plan_id: int) -> dict:
         """完整计划（含全部帧），从文件读，所以页面上看到的就是文件里的内容。"""
@@ -132,7 +145,7 @@ class ActionManager:
         with self._lock:
             if not self.review and self.can_send and self._sending is not None:
                 raise ActionError(f"计划 #{self._sending} 还在发送，审核关闭时不能再生成（会立即发送）")
-        q = self._get_q()
+        q = self._read_q()
         plan = plan_look({s: float(q[s]) for s in ARM_SDK_SLOTS}, self._names, yaw_deg, pitch_deg, move_s, hold_s)
         with self._lock:
             plan_id = self._next_id
@@ -203,7 +216,7 @@ class ActionManager:
         raise ActionError(reason)
 
     def _start(self, plan_id: int) -> None:
-        if not self.can_send:   # 孪生模式：对真机只读，计划保持"待审核"
+        if not self.can_send:
             raise ActionError(f"发送目标未启用（{self.target}），计划 #{plan_id} 只能查看，不能发送")
         with self._lock:
             if self._sending is not None:
@@ -216,13 +229,17 @@ class ActionManager:
         if sha256_of(path) != summary["sha256"]:
             self._fail(plan_id, "计划文件在生成后被改过（sha256 不一致），请重新生成")
         plan = json.loads(path.read_text(encoding="utf-8"))
-        # ② 起始姿势没变
-        q = self._get_q()
+        # ② 起始姿势没变（读不到当前姿势时计划保持"待审核"，等状态恢复后可以再点发送）
+        q = self._read_q()
         diffs = {s: abs(np.degrees(q[s] - plan["start_q"][str(s)])) for s in ARM_SDK_SLOTS}
         worst = max(diffs, key=diffs.get)
         if diffs[worst] > config.START_POSE_TOL_DEG:
             self._fail(plan_id, f"机器人姿势已经变了：{self._names.get(worst, worst)} 和计划起始姿势差 {diffs[worst]:.1f}° "
                                 f"（允许 {config.START_POSE_TOL_DEG}°），请重新生成计划")
+        # ③ 发送目标此刻安全（真机：状态新鲜、电机没报错）
+        reason = self._check_safe() if self._check_safe else None
+        if reason:
+            raise ActionError(f"现在不能发送：{reason}")
         with self._lock:
             if self._sending is not None:      # 核对期间被别人抢先了
                 raise ActionError(f"计划 #{self._sending} 还在发送，同一时间只能发一个")
@@ -247,6 +264,13 @@ class ActionManager:
                 for f in frames:
                     if self._abort.is_set():
                         status = "aborted"
+                        break
+                    reason = self._check_safe() if self._check_safe else None
+                    if reason:                 # 真机安全检查没过：按中止处理，下面平滑释放
+                        status = "aborted"
+                        with self._lock:
+                            self._plans[plan_id]["error"] = f"安全检查中止：{reason}"
+                        log.warning("计划 #%d 安全检查中止：%s", plan_id, reason)
                         break
                     self._emit(logf, clock, "plan", f["seq"], f["phase"], f["msg"])
                     last_msg = f["msg"]

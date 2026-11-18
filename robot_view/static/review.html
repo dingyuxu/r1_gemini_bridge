@@ -14,6 +14,8 @@
     header h1 { font-size:16px; margin:0; }
     header .sp { flex:1; }
     a { color: var(--accent); }
+    #real-banner { padding:8px 16px; background:#3a1d1d; border-bottom:1px solid var(--bad); color:#ffb4b4; font-size:13px; }
+    #real-banner b { color:#fff; }
     main { display:grid; grid-template-columns: 360px 1fr; gap:12px; padding:12px; height: calc(100vh - 50px); }
     section { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; }
     h2 { font-size:14px; margin:0 0 10px; color:var(--muted); font-weight:600; }
@@ -68,6 +70,10 @@
     <span class="sp"></span>
     <a href="/" target="_blank">打开 3D 视图 ↗</a>
   </header>
+  <div id="real-banner" hidden>
+    ⚠ <b>发送目标是真机 R1</b>：点"确认发送"后报文会发布到 rt/arm_sdk，机器人会真的动。
+    发送前确认：机器人处于 FSM 811 站立、周围无人无物、遥控器在手可随时切阻尼；不确定时先在 DEVICE=mac 仿真里试同一个动作。
+  </div>
   <main>
     <section>
       <h2>生成动作：look（转头看）</h2>
