@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>R1 动作审核 · rt/arm_sdk 报文</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    :root { --bg:#0f1115; --panel:#171a21; --panel2:#1f232c; --border:#2a2f3a; --text:#e6e8ee; --muted:#8b93a7;
+            --accent:#4f8cff; --ok:#37c5a3; --warn:#f5a524; --bad:#ef5350; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font:14px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--border); background:var(--panel); }
+    header h1 { font-size:16px; margin:0; }
+    header .sp { flex:1; }
+    a { color: var(--accent); }
+    main { display:grid; grid-template-columns: 360px 1fr; gap:12px; padding:12px; height: calc(100vh - 50px); }
+    section { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; }
+    h2 { font-size:14px; margin:0 0 10px; color:var(--muted); font-weight:600; }
+    label.f { display:grid; grid-template-columns: 110px 1fr; align-items:center; gap:8px; margin:6px 0; }
+    label.f small { grid-column: 2; color: var(--muted); margin-top:-4px; }
+    input[type=number] { width:100%; padding:5px 8px; background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; }
+    button { padding:6px 14px; border-radius:6px; border:1px solid var(--border); background:var(--panel2); color:var(--text); cursor:pointer; }
+    button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+    button.go { background:var(--ok); border-color:var(--ok); color:#06261e; font-weight:600; }
+    button.danger { background:var(--bad); border-color:var(--bad); color:#fff; }
+    button:disabled { opacity:.4; cursor:not-allowed; }
+    .switch { display:flex; align-items:center; gap:8px; padding:4px 10px; border:1px solid var(--border); border-radius:999px; }
+    .switch input { width:16px; height:16px; }
+    .msg { margin-top:8px; min-height:18px; font-size:13px; }
+    .msg.err { color: var(--bad); } .msg.ok { color: var(--ok); }
+    .plans .row { padding:8px; border:1px solid var(--border); border-radius:6px; margin-bottom:6px; cursor:pointer; }
+    .plans .row.sel { border-color: var(--accent); background: #18233a; }
+    .badge { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; border:1px solid var(--border); }
+    .s-pending { color:var(--warn); border-color:var(--warn); } .s-sending { color:var(--accent); border-color:var(--accent); }
+    .s-done { color:var(--ok); border-color:var(--ok); } .s-failed, .s-aborted { color:var(--bad); border-color:var(--bad); }
+    .s-rejected { color:var(--muted); }
+    .muted { color: var(--muted); }
+    .warnings { color: var(--warn); margin:6px 0; padding-left:18px; }
+    .err { color: var(--bad); }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { padding:3px 8px; border-bottom:1px solid var(--border); text-align:right; white-space:nowrap; }
+    th { position: sticky; top: 0; background: var(--panel2); color: var(--muted); font-weight: 500; }
+    td.l, th.l { text-align:left; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background:#1b2030; }
+    tbody tr.sel { background:#23345a; }
+    tbody tr.sent td { color: var(--muted); }
+    .kv { display:grid; grid-template-columns: 120px 1fr; gap:4px 12px; margin:8px 0; }
+    .kv div:nth-child(odd) { color: var(--muted); }
+    .actions { display:flex; gap:8px; align-items:center; margin:10px 0; }
+    progress { width: 240px; }
+    #detail-grid { display:grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap:12px; }
+    #frames-wrap { max-height: 420px; overflow:auto; border:1px solid var(--border); border-radius:6px; }
+    pre { background: var(--panel2); padding:10px; border-radius:6px; overflow:auto; margin:0; font-size:12px; max-height: 420px; }
+    canvas { width:100%; height:200px; background: var(--panel2); border-radius:6px; }
+    .legend span { margin-right:14px; font-size:12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>R1 动作审核 <span class="muted">· rt/arm_sdk 报文</span></h1>
+    <span id="target-chip" class="badge"></span>
+    <label class="switch" title="开：生成的计划先停在待审核，点“确认发送”才开始发；关：生成后立即发送。只对本次运行有效">
+      <input type="checkbox" id="review"> 下发前人工审核
+    </label>
+    <span id="sending-chip" class="muted"></span>
+    <span class="sp"></span>
+    <a href="/" target="_blank">打开 3D 视图 ↗</a>
+  </header>
+  <main>
+    <section>
+      <h2>生成动作：look（转头看）</h2>
+      <label class="f">yaw_deg <input type="number" id="yaw" value="30" step="1"><small>偏航：正 = 向左转，负 = 向右转</small></label>
+      <label class="f">pitch_deg <input type="number" id="pitch" value="-20" step="1"><small>俯仰：正 = 低头，负 = 抬头</small></label>
+      <label class="f">move_s <input type="number" id="move" value="1.5" step="0.1" min="0.2"><small>转过去用的时间（秒）</small></label>
+      <label class="f">hold_s <input type="number" id="hold" value="2" step="0.5" min="0"><small>到位后保持多久（秒），之后 1 s 内交还运控、头回正</small></label>
+      <button class="primary" id="create">生成计划</button>
+      <div class="msg" id="create-msg"></div>
+      <h2 style="margin-top:18px">计划列表 <span class="muted mono" id="plan-dir"></span></h2>
+      <div class="plans" id="plans"><div class="muted">还没有计划</div></div>
+    </section>
+    <section id="detail"><div class="muted">在左边生成或选择一个计划</div></section>
+  </main>
+  <script src="/static/review.js"></script>
+</body>
+</html>

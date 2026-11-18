@@ -160,7 +160,10 @@ function connect() {
 function updateLabel() {
   const p = S.latest;
   const parts = [MODE_TEXT[S.info.mode] || S.info.mode, S.label];
-  if (S.info.mode === 'sim') parts.push(`仿真时间 ${p.t.toFixed(1)} s · 实时率 ${p.rtf.toFixed(2)}`);
+  if (S.info.mode === 'sim') {
+    parts.push(`仿真时间 ${p.t.toFixed(1)} s · 实时率 ${p.rtf.toFixed(2)}`);
+    if (p.arm_w > 0) parts.push(`arm_sdk 权重 ${p.arm_w.toFixed(2)}（正在执行动作）`);
+  }
   if (S.ws !== 'ok') parts.push('⚠ 与服务断开，重连中…');
   $('#info').textContent = parts.join(' · ');
   window.__robotView.frames = S.frames;
@@ -175,6 +178,7 @@ function animate() {
 }
 
 buildScene().then(() => {
+  $('#review-link').hidden = false;   // 两种模式都有审核页面（孪生模式下只能查看，不能发送）
   connect();
   animate();
   setInterval(updateLabel, 250);

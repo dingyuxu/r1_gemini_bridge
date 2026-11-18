@@ -7,4 +7,5 @@
     .venv/bin/python -m checks.check_r1_mic         R1 麦克风链路（要连真机：DDS 话题、组播音频、ASR 文字，只读）
     .venv/bin/python -m checks.check_mujoco_model   R1 模型和槽位表（离线）
     .venv/bin/python -m checks.check_sim            本地仿真能否站稳（离线）
+    .venv/bin/python -m checks.check_actions        动作下发：规划 / 存盘 / 审核 / 发送 / 仿真执行（离线）
 """
