@@ -75,6 +75,7 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不
 |---|---|
 | `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工 |
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
+| `dds_compat.py` | `warm_up_dds_types()`：启动时在主线程预热宇树 SDK 的 DDS 消息类型，规避 cyclonedds 0.10.2 多线程首次初始化的竞态（否则相机 `VideoClient` 和扬声器 `AudioClient` 同时创建会报 `'NoneType' object has no attribute 'SupportsBasic'`）；`voice_chat.py` 的 `main()` 开头调用 |
 | `ingestion/audio/pump.py` | 通用 PCM 源 → Gemini 推送循环 `pump_pcm_to_gemini`（半双工时发静音帧保持流连续）；Mac 麦克风与 R1 组播麦克风共用 |
 | `ingestion/audio/mac/` | Mac 麦克风采集：`config.py` 采样参数，`source.py` `MacMicSource`（PortAudio 回调 → asyncio 队列） |
 | `ingestion/audio/r1/pcm/` | R1 麦克风原始音频：`config.py` 组播地址/网段，`source.py` `R1MicSource`（加入组播 → `loop.add_reader` 收 UDP → asyncio 队列；5 s 无数据告警） |

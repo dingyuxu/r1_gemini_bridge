@@ -37,6 +37,7 @@ from ingestion.camera.r1 import R1CameraSource  # noqa: E402
 from model_output import receive_from_gemini  # noqa: E402
 from model_output.audio.mac import play_to_mac_speaker  # noqa: E402
 from model_output.audio.r1 import play_to_r1_speaker  # noqa: E402
+from dds_compat import warm_up_dds_types  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("voice")
@@ -219,6 +220,7 @@ async def _amain():
 
 
 def main():
+    warm_up_dds_types()   # 必须在任何线程之前：规避 cyclonedds 0.10.2 多线程初始化消息类型的竞态（见 dds_compat.py）
     try:
         asyncio.run(_amain())
     except KeyboardInterrupt:
