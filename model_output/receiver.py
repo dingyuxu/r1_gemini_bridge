@@ -6,6 +6,8 @@ Gemini Live → 本地 的接收循环（输出侧生产者），与具体设备
                               interrupted                → spk_q.put(None) 哨兵 + on_interrupted()
                               输入/输出转写、搜索来源     → 打印到终端
                               turn_complete              → spk_q.put(TURN_END) 标记
+                              tool_call（函数调用）       → on_tool_call(tool_call)，放到后台任务里执行，
+                                                           不阻塞接收（如 model_output/actions 调 robot_view 转头）
 
 只负责"收和分拣"，不播放、不持有半双工状态，也不知道下游是什么设备。
 所有给扬声器的信息（音频、打断、本轮结束）都按顺序放进 spk_q，由各设备的 speaker loop 自行处理。
@@ -14,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 log = logging.getLogger("llm.recv")
 
@@ -23,22 +25,38 @@ log = logging.getLogger("llm.recv")
 TURN_END = object()
 
 
+def _log_task_error(task: asyncio.Task) -> None:
+    if not task.cancelled() and task.exception():
+        log.error("处理 tool call 出错：%r", task.exception())
+
+
 async def receive_from_gemini(
     session,
     spk_q: asyncio.Queue,
     *,
     on_interrupted: Optional[Callable[[], None]] = None,
+    on_tool_call: Optional[Callable[[object], Awaitable[None]]] = None,
 ) -> None:
     """
     持续接收 Gemini 消息直到任务被取消。
 
     spk_q:          元素为 bytes（音频块）/ None（打断哨兵）/ TURN_END（本轮结束）
     on_interrupted: 服务端报告用户插话时调用（同步），用于清零半双工时间戳；与设备无关
+    on_tool_call:   收到函数调用时调用（异步，后台执行），负责执行并 session.send_tool_response；None = 不处理
     """
+    pending: set[asyncio.Task] = set()   # 持有后台任务的引用，避免被垃圾回收
     # SDK 的 session.receive() 在每个 turn_complete 后结束迭代，必须外层循环重新进入，
     # 否则只能收到第一轮回复。
     while True:
         async for msg in session.receive():
+            if msg.tool_call and on_tool_call:
+                task = asyncio.create_task(on_tool_call(msg.tool_call))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+                task.add_done_callback(_log_task_error)
+            if msg.tool_call_cancellation:
+                log.info("Gemini 取消了函数调用 %s（已发出的动作不会撤回，需要时在审核页面中止）",
+                         msg.tool_call_cancellation.ids)
             sc = msg.server_content
             if not sc:
                 continue

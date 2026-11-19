@@ -1,12 +1,16 @@
 """
-Stage 1：纯语音对话（不挂任何机器人工具）。
+语音对话 + 机器人动作（tool call）。
 
     DEVICE=mac   Mac 麦克风(音频流) ──► Gemini Live ──► Gemini 语音 ──► Mac 扬声器；Mac 摄像头
     DEVICE=r1    R1 麦克风 ──► Gemini Live ──► Gemini 语音 ──► R1 扬声器；R1 前置相机
                  R1_MIC=pcm  组播原始音频流（需麦克风处于唤醒模式；默认）
                  R1_MIC=dds  固件 ASR 文字（rt/audio_msg）
 
-用法:  在 .env 里设置 DEVICE=mac 或 DEVICE=r1，然后
+动作：启动时从 robot_view（python -m robot_view，另一个进程）读动作列表，作为函数声明交给 Gemini；
+     Gemini 调用（如 look 转头）时经 HTTP 交给 robot_view 规划 / 审核 / 发送（model_output/actions/）。
+     robot_view 没开就不挂动作工具，只能聊天。动作发给仿真还是真机由 robot_view 的 DEVICE 决定。
+
+用法:  在 .env 里设置 DEVICE=mac 或 DEVICE=r1，（要动作的话先启动 robot_view）然后
        .venv/bin/python voice_chat.py
        说话即可。Ctrl-C 退出。
 
@@ -15,6 +19,7 @@ Stage 1：纯语音对话（不挂任何机器人工具）。
   2. 用语音回答（不是文字）
   3. 你插话时它会停下来听
   4. 多轮之间有记忆
+  5. "往左看一下" → 调用 look，robot_view 审核页面出现计划
 """
 from __future__ import annotations
 
@@ -35,6 +40,7 @@ from ingestion.camera import CameraSource, pump_video_to_gemini  # noqa: E402
 from ingestion.camera.mac import MacCameraSource  # noqa: E402
 from ingestion.camera.r1 import R1CameraSource  # noqa: E402
 from model_output import receive_from_gemini  # noqa: E402
+from model_output.actions import handle_tool_call, load_robot_tools  # noqa: E402
 from model_output.audio.mac import play_to_mac_speaker  # noqa: E402
 from model_output.audio.r1 import play_to_r1_speaker  # noqa: E402
 from dds_compat import warm_up_dds_types  # noqa: E402
@@ -78,9 +84,18 @@ SYSTEM_PROMPT = (
     "detect it from the user's speech, not from this instruction or any other context. "
     "If you are not sure which language it was, ask briefly in that language. "
     "Keep answers short — one or two sentences — because you are talking out loud. "
-    "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check. "
-    "You cannot move yet; if asked to move, say that motion control is not connected."
+    "Use Google Search for weather, news, prices, or anything time-sensitive instead of saying you cannot check."
 )
+# 动作提示：robot_view 连上、挂了动作工具时用 MOTION_PROMPT，否则用 NO_MOTION_PROMPT
+MOTION_PROMPT = (
+    " You can move your head with the look tool: positive yaw_deg turns left, negative turns right; "
+    "positive pitch_deg looks down, negative looks up; angles are relative to straight ahead, "
+    "and the head returns to forward by itself after the hold time. "
+    "Call look when the user asks you to look or turn somewhere; do not call it unprompted. "
+    "Base what you say on the tool result: if its status is pending, the motion is waiting for a human to "
+    "confirm it on the review page and you have not moved yet; if it returns an error, say briefly why you cannot."
+)
+NO_MOTION_PROMPT = " You cannot move right now; if asked to move, say that motion control is not connected."
 VISION_PROMPT = (
     " You continuously receive frames from the robot's front camera. "
     "When the user asks what you see, who is there, or about objects/text in front of you, "
@@ -144,10 +159,16 @@ class VoiceChat:
         client = make_client()
         from location import get_location
         loc = await asyncio.to_thread(get_location)
-        prompt = SYSTEM_PROMPT + (" " + loc.prompt_text() if loc else "") + VISION_PROMPT
+        # 动作工具：从 robot_view 读函数声明；没开 robot_view 时为空，只聊天
+        robot_tools = await asyncio.to_thread(load_robot_tools)
+        prompt = (SYSTEM_PROMPT + (MOTION_PROMPT if robot_tools else NO_MOTION_PROMPT)
+                  + (" " + loc.prompt_text() if loc else "") + VISION_PROMPT)
+        tools: list = [{"google_search": {}}]   # grounding：天气、新闻等实时信息走 Google 搜索
+        if robot_tools:
+            tools.append(types.Tool(function_declarations=robot_tools))
         config = types.LiveConnectConfig(
             response_modalities=["AUDIO"],
-            tools=[{"google_search": {}}],  # grounding：天气、新闻等实时信息走 Google 搜索
+            tools=tools,
             system_instruction=types.Content(parts=[types.Part(text=prompt)]),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
@@ -175,6 +196,7 @@ class VoiceChat:
                 asyncio.create_task(receive_from_gemini(
                     session, self.spk_q,
                     on_interrupted=self._on_interrupted,
+                    on_tool_call=(lambda tc: handle_tool_call(session, tc)) if robot_tools else None,
                 )),
                 asyncio.create_task(self.speaker_loop()),
             ]

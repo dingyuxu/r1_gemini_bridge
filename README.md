@@ -69,11 +69,25 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不
 3. 先用 `.venv/bin/python -m checks.check_r1_mic` 走一遍：列 DDS 话题 → 监听组播音频 → 订阅 ASR 文字，最后会建议 `R1_MIC` 该填什么
 4. `.env` 设 `DEVICE=r1`（及 `R1_MIC`），运行 `.venv/bin/python voice_chat.py`，对着机器人说话
 
+## 4. 让 Gemini 动起来（tool call）
+
+动作的规划、审核、发送都在 `robot_view` 里；`voice_chat.py` 启动时从它读动作列表交给 Gemini，Gemini 调用时经 HTTP 转给它。
+
+```bash
+.venv/bin/python -m robot_view     # 终端 1：先开，浏览器打开 http://127.0.0.1:8010/review
+.venv/bin/python voice_chat.py     # 终端 2：日志里出现 "🦾 已挂动作工具 … look" 才能动
+```
+
+- 对它说"往左看一下" → 终端打印 `🦾 调用 look {...} → 计划 #N 待审核`，审核页面出现这个计划
+- **人工审核默认开**：计划停在"待审核"，Gemini 会说"在等确认"；在审核页面点"确认发送"才会动。想让它说完就动，在审核页面关掉"下发前人工审核"（只对本次运行有效）。LLM 不会替人点确认
+- 动作发给仿真还是真机由 **robot_view** 的 `DEVICE` 决定（两个进程读同一份 `.env`）
+- `robot_view` 没开时 `voice_chat.py` 照常聊天，只是不挂动作工具（问它动作会说动作控制没连上）
+
 ## 文件说明
 
 | 文件 | 作用 |
 |---|---|
-| `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工 |
+| `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工；启动时从 robot_view 读动作工具（读不到就只聊天） |
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
 | `dds_compat.py` | `warm_up_dds_types()`：启动时在主线程预热宇树 SDK 的 DDS 消息类型，规避 cyclonedds 0.10.2 多线程首次初始化的竞态（否则相机 `VideoClient` 和扬声器 `AudioClient` 同时创建会报 `'NoneType' object has no attribute 'SupportsBasic'`）；`voice_chat.py` 的 `main()` 开头调用 |
 | `ingestion/audio/pump.py` | 通用 PCM 源 → Gemini 推送循环 `pump_pcm_to_gemini`（半双工时发静音帧保持流连续）；Mac 麦克风与 R1 组播麦克风共用 |
@@ -83,7 +97,8 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不
 | `ingestion/camera/pump.py` | 通用摄像头源 → Gemini 推送循环 `pump_video_to_gemini`（按 `VIDEO_FPS` 取最新一帧 JPEG，无新帧不发；可选 `VIDEO_DUMP_DIR` 落盘）；Mac 摄像头与 R1 前置相机共用 |
 | `ingestion/camera/mac/` | Mac 摄像头采集：`config.py` 设备/尺寸/质量，`source.py` `MacCameraSource`（后台线程抓帧 → 最新一帧 JPEG） |
 | `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
-| `model_output/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列 |
+| `model_output/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列；函数调用（tool_call）→ `on_tool_call` 后台执行 |
+| `model_output/actions/` | LLM 发起的机器人动作：`load_robot_tools()` 启动时 `GET /api/tools` 把 robot_view 的动作变成 Gemini 函数声明；`handle_tool_call()` 把 Gemini 的调用 `POST /api/tools/<名字>` 交给 robot_view，再把结果（计划编号、状态、实际生效参数、警告 / 错误）回给 Gemini。不替人点确认、不等动作做完；`config.py` robot_view 地址（读 `ROBOT_VIEW_HOST/PORT`）和 HTTP 超时 |
 | `model_output/audio/mac/` | Mac 扬声器播放循环 |
 | `model_output/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
 | `location.py` | 把机器人所在位置注入 system prompt |
