@@ -4,7 +4,7 @@
 PD 增益和扶正参数照抄参考项目 stand-in 模式里 FSM 811（Start）的默认值（r1_sim/sim/motion_service.py、config.yaml），
 在本模型上验证过：静止站立 10 s，骨盆最大倾斜 < 1°（checks/check_sim.py）。
 
-动作怎么算、怎么存、怎么审核（两种模式共用）的参数不在这里，在 robot_view/actions/config.py。
+动作怎么算、怎么存、怎么审核（两种模式共用）的参数不在这里，在 robot_view/motion/config.py（报文）、robot_view/execution/config.py（存盘 / 审核）。
 """
 from __future__ import annotations
 

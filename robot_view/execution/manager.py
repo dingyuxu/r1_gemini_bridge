@@ -1,10 +1,11 @@
 """
 动作计划的存盘、审核和发送：先把一个动作的全部报文帧算好、存成本地文件，再（可选人工审核后）一帧一帧发出去。
 仿真和孪生两种模式共用这一套；和模式有关的只有构造时传进来的两个函数 deliver / get_joint_angles。
+和是哪个动作也无关：动作由 robot_view/tools/ 里的 tool 定义，这里只按 tool 名和参数生成计划。
 
-    生成    create_look(参数)
-              │ get_joint_angles() 读此刻的关节角作为起始姿势 → look.plan_look() 算出全部帧
-              │ 写成 PLAN_DIR/<时间>_<编号>_look.json，记下文件的 sha256
+    生成    create_plan(tool 名, 参数)
+              │ get_joint_angles() 读此刻的关节角作为起始姿势 → tools.plan_tool() 校验参数、算出全部帧
+              │ 写成 PLAN_DIR/<时间>_<编号>_<tool 名>.json，记下文件的 sha256
               ▼
             ┌─ review 开（默认）─▶ 状态"待审核"，什么都不发；在 /review 页面查看每一帧
             │                        ├ 点"确认发送" approve() ─┐
@@ -42,11 +43,12 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from ..motion import config as motion_config
+from ..motion.joints import ARM_SDK_SLOTS
+from ..tools import plan_tool
 from . import config
-from .arm_sdk import ARM_SDK_SLOTS
-from .look import plan_look
 
-log = logging.getLogger("robot_view.actions")
+log = logging.getLogger("robot_view.execution")
 
 STATUS_TEXT = {"pending": "待审核", "sending": "发送中", "done": "已完成",
                "rejected": "已拒绝", "aborted": "已中止", "failed": "失败"}
@@ -76,7 +78,7 @@ def sent_log_path(plan_file: Path) -> Path:
 class ActionManager:
     def __init__(self, deliver: Optional[Callable[[dict], None]], get_joint_angles: Callable[[], np.ndarray],
                  joint_names: dict[int, str], target: str, pose_source: str, plan_dir: Path = config.PLAN_DIR,
-                 review: bool = config.REVIEW_BEFORE_SEND, frame_period: float = 1.0 / config.FRAME_HZ,
+                 review: bool = config.REVIEW_BEFORE_SEND, frame_period: float = 1.0 / motion_config.FRAME_HZ,
                  check_safe: Optional[Callable[[], Optional[str]]] = None, real_robot: bool = False):
         """
         deliver          : 发出一条 LowCmd_；None = 不能发送
@@ -119,10 +121,8 @@ class ActionManager:
         with self._lock:
             plans = [dict(p) for p in sorted(self._plans.values(), key=lambda p: -p["id"])]
             return {"review": self.review, "sending": self._sending, "plan_dir": str(self.plan_dir),
-                    "frame_hz": config.FRAME_HZ, "target": self.target, "can_send": self.can_send,
+                    "frame_hz": motion_config.FRAME_HZ, "target": self.target, "can_send": self.can_send,
                     "real_robot": self.real_robot, "pose_source": self.pose_source,
-                    # look 软限位（度），页面上标在输入框旁；超出的部分规划时会被截到限位（look.py）
-                    "look_limits": {"yaw_deg": config.HEAD_YAW_LIMIT_DEG, "pitch_deg": config.HEAD_PITCH_LIMIT_DEG},
                     "plans": plans}
 
     def load(self, plan_id: int) -> dict:
@@ -143,13 +143,16 @@ class ActionManager:
             self.review = bool(enabled)
         log.info("下发前人工审核：%s", "开" if enabled else "关")
 
-    def create_look(self, yaw_deg, pitch_deg, move_s=config.LOOK_DEFAULT_MOVE_S, hold_s=config.LOOK_DEFAULT_HOLD_S) -> dict:
-        """生成一个 look 计划并存盘；审核关闭且能发送时直接开始发送。参数不合法抛 ValueError。"""
+    def create_plan(self, tool: str, params: dict) -> dict:
+        """
+        按 tool 名和参数生成一个计划并存盘；审核关闭且能发送时直接开始发送。
+        没有这个 tool 抛 KeyError，参数不合法抛 ValueError（tool 定义在 robot_view/tools/）。
+        """
         with self._lock:
             if not self.review and self.can_send and self._sending is not None:
                 raise ActionError(f"计划 #{self._sending} 还在发送，审核关闭时不能再生成（会立即发送）")
         q = self._read_q()
-        plan = plan_look({s: float(q[s]) for s in ARM_SDK_SLOTS}, self._names, yaw_deg, pitch_deg, move_s, hold_s)
+        plan = plan_tool(tool, params, {s: float(q[s]) for s in ARM_SDK_SLOTS}, self._names)
         with self._lock:
             plan_id = self._next_id
             self._next_id += 1
@@ -167,7 +170,7 @@ class ActionManager:
             }
             self._plans[plan_id] = summary
             review = self.review
-        log.info("计划 #%d 已生成：look %s → %d 帧，存于 %s", plan_id, plan["effective"], plan["n_frames"], path)
+        log.info("计划 #%d 已生成：%s %s → %d 帧，存于 %s", plan_id, plan["action"], plan["effective"], plan["n_frames"], path)
         if not review:
             if self.can_send:
                 self._start(plan_id)
@@ -249,7 +252,7 @@ class ActionManager:
             self._sending = plan_id
             self._plans[plan_id]["status"] = "sending"
             self._abort.clear()
-        log.info("计划 #%d 开始发送：%d 帧，%.0f Hz", plan_id, len(plan["frames"]), config.FRAME_HZ)
+        log.info("计划 #%d 开始发送：%d 帧，%.0f Hz", plan_id, len(plan["frames"]), motion_config.FRAME_HZ)
         self._thread = threading.Thread(target=self._send, args=(plan_id, plan["frames"], sent_log_path(path)),
                                         name=f"send-plan-{plan_id}", daemon=True)
         self._thread.start()
@@ -312,7 +315,7 @@ class ActionManager:
         以最后发出的那条消息为准，只把 mode_pr 从它的值线性降到 0，其余字段（各关节 q / kp / kd …）一律不变。
         这些帧不在审核过的计划里，但也全部写进发送记录（source = "abort_release"）。
         """
-        n = max(1, round(config.RELEASE_S * config.FRAME_HZ))
+        n = max(1, round(motion_config.RELEASE_S * motion_config.FRAME_HZ))
         w0 = last_msg["mode_pr"] / 100.0
         log.info("平滑释放：权重 %.2f → 0，%d 帧", w0, n)
         for k in range(1, n + 1):

@@ -25,8 +25,8 @@ from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublish
 from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_
 from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_, LowState_
 
-from robot_view.actions.arm_sdk import ARM_SDK_SLOTS, HEAD_PITCH, HEAD_YAW
-from robot_view.actions.manager import ActionError, ActionManager
+from robot_view.motion.joints import ARM_SDK_SLOTS, HEAD_PITCH, HEAD_YAW
+from robot_view.execution.manager import ActionError, ActionManager
 from robot_view.model import load_r1
 from robot_view.pose import lowest_point_z, stand_pose_by_slot
 from robot_view.scene_export import body_poses
@@ -148,7 +148,7 @@ mgr = ActionManager(deliver=sender.send, get_joint_angles=twin.joint_angles, joi
                     target="假机器人", pose_source="真机实测（rt/lowstate）", plan_dir=tmpdir, review=True,
                     check_safe=twin.check_safe, real_robot=True)
 time.sleep(0.2)
-p = mgr.create_look(-20, -15, move_s=0.5, hold_s=0.3)
+p = mgr.create_plan("look", {"yaw_deg": -20, "pitch_deg": -15, "move_s": 0.5, "hold_s": 0.3})
 plan = json.loads(Path(p["file"]).read_text(encoding="utf-8"))
 check("计划起始姿势 = 真机实测（头 +10° / −25°）",
       abs(math.degrees(plan["start_q"]["29"]) - 10) < 1e-3 and abs(math.degrees(plan["start_q"]["30"]) + 25) < 1e-3)
@@ -171,7 +171,7 @@ print("\n[4] 安全检查")
 
 def run_and_break(desc: str, breaker, restore, expect: str) -> None:
     time.sleep(1.5)                                   # 等假机器人状态稳定、上一次的权重归零
-    pl = mgr.create_look(25, 10, move_s=1.0, hold_s=3.0)
+    pl = mgr.create_plan("look", {"yaw_deg": 25, "pitch_deg": 10, "move_s": 1.0, "hold_s": 3.0})
     robot.take()
     mgr.approve(pl["id"])
     time.sleep(0.6)
@@ -221,13 +221,13 @@ time.sleep(1.5)
 robot.publishing = False
 time.sleep(0.4)
 try:
-    mgr.create_look(10, 0)
+    mgr.create_plan("look", {"yaw_deg": 10, "pitch_deg": 0})
     check("没有新鲜的 rt/lowstate 时不能生成计划", False)
 except ActionError as e:
     check("没有新鲜的 rt/lowstate 时不能生成计划", "rt/lowstate" in str(e), str(e))
 robot.publishing = True
 time.sleep(0.5)
-pk = mgr.create_look(10, 0)
+pk = mgr.create_plan("look", {"yaw_deg": 10, "pitch_deg": 0})
 robot.publishing = False
 time.sleep(0.4)
 try:

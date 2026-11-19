@@ -13,7 +13,7 @@
        写进 data.ctrl → mj_step 时作用在关节上            写进 data.xfrc_applied（施加在骨盆上的外力 / 外力矩）
        超出 ctrlrange 的部分 MuJoCo 自动截掉              真机没有这个力；它让机器人不会倒，但腿的表现不真实
 
-    ③ arm_sdk 叠加（只作用于 13 个上半身关节，消息格式见 robot_view/actions/arm_sdk.py）
+    ③ arm_sdk 叠加（只作用于 13 个上半身关节，消息格式见 robot_view/motion/arm_sdk.py）
        最新收到的一条 LowCmd_ 给出每个关节的 q / dq / kp / kd / tau 和权重 w = mode_pr / 100：
          ctrl = (1 − w) × ①算出的力矩 + w × [kp·(q − 当前角) + kd·(dq − 当前角速度) + tau]
        报文 100 Hz、物理 500 Hz，所以一帧会连续用 5 个物理步，直到下一帧到来（和真机"用最新一帧"一样）
@@ -28,7 +28,7 @@ import math
 import mujoco
 import numpy as np
 
-from ..actions.arm_sdk import ARM_SDK_SLOTS
+from ..motion.joints import ARM_SDK_SLOTS
 from ..model import R1Model
 from ..pose import stand_pose_by_slot
 from . import config
@@ -90,7 +90,7 @@ class StandIn:
 
     def receive_arm_sdk(self, msg: dict, sim_time: float) -> None:
         """
-        收到一条 rt/arm_sdk 的 LowCmd_（格式见 robot_view/actions/arm_sdk.py）。只存起来，下一个物理步 apply() 时生效。
+        收到一条 rt/arm_sdk 的 LowCmd_（格式见 robot_view/motion/arm_sdk.py）。只存起来，下一个物理步 apply() 时生效。
         和真机一样只认 13 个 arm_sdk 槽位，其余 22 个槽位被忽略。
         """
         mc = msg["motor_cmd"]

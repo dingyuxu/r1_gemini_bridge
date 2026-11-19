@@ -4,13 +4,15 @@
     GET  /review                      审核页面
     GET  /api/actions                 审核开关、发送目标、正在发送哪个、所有计划的概要（页面每 0.4 s 轮询一次）
     POST /api/actions/review          {"enabled": true|false}       切换"下发前人工审核"（只对本次运行有效）
-    POST /api/actions/look            {"yaw_deg", "pitch_deg", "move_s", "hold_s"}   生成 look 计划并存盘
+    GET  /api/tools                   全部动作（tool）：给 LLM 的函数声明 + 给页面的表单描述（参数、范围、默认值）
+    POST /api/tools/<tool 名>          参数对象，如 {"yaw_deg": 30, "pitch_deg": 10}   生成计划并存盘
+                                      （以后 voice_chat 里 LLM 调用 tool 也走这个接口）
     GET  /api/actions/<编号>           一个计划的全部内容（从计划文件读）
     POST /api/actions/<编号>/approve   确认发送（仿真：发给仿真；孪生：发到真机 rt/arm_sdk）
     POST /api/actions/<编号>/reject    拒绝
     POST /api/actions/abort           中止正在发送的计划
 
-出错时返回 {"detail": "原因"}：参数不对 400，没有这个计划 404，当前状态不允许（如正在发送、不能发送）409。
+出错时返回 {"detail": "原因"}：参数不对 400，没有这个计划 / 没有这个 tool 404，当前状态不允许（如正在发送、不能发送）409。
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import FileResponse
 
 from ..server import STATIC_DIR
+from ..tools import tool_declarations, tool_ui
 from .manager import ActionError, ActionManager
 
 
@@ -48,12 +51,13 @@ def build_review_router(mgr: ActionManager) -> APIRouter:
         mgr.set_review(bool(payload.get("enabled")))
         return mgr.status()
 
-    @r.post("/api/actions/look")
-    def create_look(payload: dict = Body(...)) -> dict:
-        args = {k: payload[k] for k in ("yaw_deg", "pitch_deg", "move_s", "hold_s") if payload.get(k) not in (None, "")}
-        if "yaw_deg" not in args or "pitch_deg" not in args:
-            raise HTTPException(400, "yaw_deg 和 pitch_deg 必填")
-        return call(mgr.create_look, **args)
+    @r.get("/api/tools")
+    def tools() -> dict:
+        return {"declarations": tool_declarations(), "ui": tool_ui()}
+
+    @r.post("/api/tools/{name}")
+    def create_plan(name: str, payload: dict = Body(default_factory=dict)) -> dict:
+        return call(mgr.create_plan, name, payload)
 
     @r.post("/api/actions/abort")
     def abort() -> dict:

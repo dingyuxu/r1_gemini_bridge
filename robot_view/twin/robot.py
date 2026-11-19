@@ -28,7 +28,7 @@ from typing import Optional
 import mujoco
 import numpy as np
 
-from ..actions.arm_sdk import ARM_SDK_SLOTS
+from ..motion.joints import ARM_SDK_SLOTS
 from ..model import R1Model
 from ..pose import lowest_point_z, place_standing
 from ..scene_export import body_poses

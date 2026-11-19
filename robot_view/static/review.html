@@ -21,7 +21,7 @@
     h2 { font-size:14px; margin:0 0 10px; color:var(--muted); font-weight:600; }
     label.f { display:grid; grid-template-columns: 110px 1fr; align-items:center; gap:8px; margin:6px 0; }
     label.f small { grid-column: 2; color: var(--muted); margin-top:-4px; }
-    input[type=number] { width:100%; padding:5px 8px; background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; }
+    input[type=number], select { width:100%; padding:5px 8px; background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; }
     input[type=number]:invalid { border-color: var(--warn); }
     .lim { color: var(--text); }
     .lim.over { color: var(--warn); }
@@ -79,11 +79,10 @@
   </div>
   <main>
     <section>
-      <h2>生成动作：look（转头看）</h2>
-      <label class="f">yaw_deg <input type="number" id="yaw" value="30" step="1"><small>偏航：正 = 向左转，负 = 向右转<br><span class="lim" id="yaw-lim">范围：读取中…</span></small></label>
-      <label class="f">pitch_deg <input type="number" id="pitch" value="-20" step="1"><small>俯仰：正 = 低头，负 = 抬头<br><span class="lim" id="pitch-lim">范围：读取中…</span></small></label>
-      <label class="f">move_s <input type="number" id="move" value="1.5" step="0.1" min="0.2"><small>转过去用的时间（秒）</small></label>
-      <label class="f">hold_s <input type="number" id="hold" value="2" step="0.5" min="0"><small>到位后保持多久（秒），之后 1 s 内交还运控、头回正</small></label>
+      <h2>生成动作</h2>
+      <label class="f">动作 <select id="tool"></select></label>
+      <div class="muted" id="tool-desc" style="margin:2px 0 8px"></div>
+      <div id="tool-form"><div class="muted">读取动作列表…</div></div>
       <button class="primary" id="create">生成计划</button>
       <div class="msg" id="create-msg"></div>
       <h2 style="margin-top:18px">计划列表 <span class="muted mono" id="plan-dir"></span></h2>

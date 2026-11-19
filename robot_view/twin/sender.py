@@ -1,5 +1,5 @@
 """
-真机发送端：把一条 LowCmd_（dict，格式见 robot_view/actions/arm_sdk.py）写成 SDK 的 unitree_hg LowCmd_，发布到 rt/arm_sdk。
+真机发送端：把一条 LowCmd_（dict，格式见 robot_view/motion/arm_sdk.py）写成 SDK 的 unitree_hg LowCmd_，发布到 rt/arm_sdk。
 
     ActionManager 发送线程（100 Hz）                       本模块                                  R1 运控
     ────────────────────────────────                       ──────────────────────────────          ─────────

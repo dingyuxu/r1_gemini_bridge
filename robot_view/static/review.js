@@ -1,16 +1,19 @@
 // R1 动作审核页面
 //
+// 启动时读一次 /api/tools，按每个动作（tool）的参数表自动生成表单（参数名、方向说明、范围、默认值），以后加 tool 不用改这里。
 // 每 0.4 s 轮询 /api/actions，刷新审核开关、计划列表和当前计划的发送进度。
 // 选中一个计划时，从 /api/actions/<编号> 读出完整计划（服务端直接读计划文件），画出：
-//   - 头俯仰 / 头偏航的目标角和权重随时间的曲线（按阶段 enable / move / hold / release 分段着色）
+//   - 动作段列表（每段的目标角、实际时长、帧范围）
+//   - 实际在动的关节的目标角和权重随时间的曲线（按阶段 enable / move / hold / release 分段着色）
 //   - 逐帧表格：点一行，右边显示这一帧要发送的完整 LowCmd_（mode_pr、mode_machine、35 个 motor_cmd、reserve、crc）
 // "确认发送" / "拒绝" / "中止" 分别调用 approve / reject / abort。
 const $ = (s) => document.querySelector(s);
 const STATUS = { pending: '待审核', sending: '发送中', done: '已完成', rejected: '已拒绝', aborted: '已中止', failed: '失败' };
 const PHASE_COLOR = { enable: '#3a3f4b', move: '#1d2c4a', hold: '#1f3a33', release: '#3a2f1d' };
+const LINE_COLORS = ['#4f8cff', '#37c5a3', '#e86bd1', '#9ccc65', '#ff8a65', '#4dd0e1', '#ffd54f', '#b39ddb'];
 const deg = (r) => (r * 180) / Math.PI;
 const f1 = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-const S = { status: null, selected: null, plan: null, summary: null, selFrame: 0, lastSent: -1 };
+const S = { status: null, tools: [], selected: null, plan: null, summary: null, selFrame: 0, lastSent: -1, moving: [] };
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -21,22 +24,59 @@ async function api(path, opts) {
 const post = (path, data) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data || {}) });
 const badge = (st) => `<span class="badge s-${st}">${STATUS[st] || st}</span>`;
 function msg(el, text, ok) { el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'err'); }
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-// ---------------------------------------------------------------- look 限位
-// 上下限来自后端 /api/actions 的 look_limits（= actions/config.py 的软限位），对称：-lim ~ +lim。
-// 这里只做标注和提醒；超出的值照样能提交，规划时会被截到限位并在计划里写警告（look.py）
-function renderLookLimits(lims) {
-  if (!lims) return;
-  for (const [id, key, neg, pos] of [['yaw', 'yaw_deg', '向右', '向左'], ['pitch', 'pitch_deg', '抬头', '低头']]) {
-    const lim = lims[key], input = $('#' + id), label = $('#' + id + '-lim');
-    input.min = -lim; input.max = lim;
-    const v = parseFloat(input.value);
-    const over = Number.isFinite(v) && Math.abs(v) > lim;
-    label.textContent = `范围：${f1(-lim)}°（${neg}）~ ${f1(lim)}°（${pos}）` + (over ? `，当前值超出，会被截到 ${f1(Math.sign(v) * lim)}°` : '');
+// 参数值的显示：*_deg 带 °，*_s 带 s
+function fmtParam(k, v) {
+  if (typeof v !== 'number') return `${k}=${JSON.stringify(v)}`;
+  if (k.endsWith('_deg')) return `${k.slice(0, -4)} ${f1(v)}°`;
+  if (k.endsWith('_s')) return `${k.slice(0, -2)} ${v} s`;
+  return `${k}=${v}`;
+}
+const fmtParams = (obj, skipTimes) => Object.entries(obj || {}).filter(([k]) => !(skipTimes && k.endsWith('_s'))).map(([k, v]) => fmtParam(k, v)).join('，');
+
+// ---------------------------------------------------------------- 动作表单（按 /api/tools 的参数表生成）
+const tool = () => S.tools.find((t) => t.name === $('#tool').value);
+
+function renderToolForm() {
+  const t = tool();
+  if (!t) return;
+  $('#tool-desc').textContent = t.description;
+  $('#tool-form').innerHTML = t.params.map((p) => `
+    <label class="f">${esc(p.name)}
+      <input type="number" id="p-${esc(p.name)}" step="${p.step}" min="${p.minimum}" max="${p.maximum}"
+             value="${p.default ?? 0}" placeholder="${p.required ? '必填' : ''}">
+      <small>${esc(p.hint || p.description)}<br><span class="lim" id="lim-${esc(p.name)}"></span></small>
+    </label>`).join('');
+  for (const p of t.params) $(`#p-${p.name}`).addEventListener('input', renderRanges);
+  renderRanges();
+}
+
+// 范围提示：clamp 的参数超出时提示会被截到哪；reject 的参数超出时提示会被拒绝
+function renderRanges() {
+  const t = tool();
+  if (!t) return;
+  for (const p of t.params) {
+    const v = parseFloat($(`#p-${p.name}`).value), label = $(`#lim-${p.name}`);
+    const over = Number.isFinite(v) && (v < p.minimum || v > p.maximum);
+    let text = `范围：${p.minimum} ~ ${p.maximum}${p.unit}` + (p.required ? '，必填' : `，默认 ${p.default}${p.unit}`);
+    if (over) text += p.out_of_range === 'clamp' ? `；当前值超出，会被截到 ${Math.min(Math.max(v, p.minimum), p.maximum)}${p.unit}` : '；当前值超出，会被拒绝';
+    label.textContent = text;
     label.className = 'lim' + (over ? ' over' : '');
   }
 }
-for (const id of ['yaw', 'pitch']) $('#' + id).addEventListener('input', () => renderLookLimits(S.status && S.status.look_limits));
+
+async function loadTools() {
+  try {
+    S.tools = (await api('/api/tools')).ui;
+  } catch (e) {
+    $('#tool-form').innerHTML = `<div class="err">读取动作列表失败：${esc(e.message)}</div>`;
+    return;
+  }
+  $('#tool').innerHTML = S.tools.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
+  $('#tool').onchange = renderToolForm;
+  renderToolForm();
+}
 
 // ---------------------------------------------------------------- 轮询
 async function poll() {
@@ -54,7 +94,6 @@ async function poll() {
   chip.className = 'badge ' + (st.real_robot ? 's-failed' : st.can_send ? 's-sending' : 's-rejected');
   chip.title = st.can_send ? '' : '这个模式下可以生成、存盘、查看计划，但不会发送任何报文';
   $('#real-banner').hidden = !st.real_robot;
-  renderLookLimits(st.look_limits);
   const sp = st.sending != null ? st.plans.find((p) => p.id === st.sending) : null;
   $('#sending-chip').textContent = sp ? `▶ 发送中 #${sp.id}：${sp.sent}/${sp.n_frames} 帧` : '空闲';
   renderList();
@@ -69,7 +108,7 @@ function renderList() {
   if (!plans.length) { $('#plans').innerHTML = '<div class="muted">还没有计划</div>'; return; }
   $('#plans').innerHTML = plans.map((p) => `
     <div class="row ${p.id === S.selected ? 'sel' : ''}" data-id="${p.id}">
-      <div>#${p.id} ${p.action} · yaw ${f1(p.effective.yaw_deg)}° pitch ${f1(p.effective.pitch_deg)}° ${badge(p.status)}</div>
+      <div>#${p.id} ${esc(p.action)} · ${esc(fmtParams(p.effective, true))} ${badge(p.status)}</div>
       <div class="muted mono">${p.created.slice(11)} · ${p.n_frames} 帧 · ${p.duration_s} s${p.warnings.length ? ` · <span style="color:var(--warn)">${p.warnings.length} 条警告</span>` : ''}</div>
     </div>`).join('');
   document.querySelectorAll('#plans .row').forEach((el) => el.onclick = () => select(Number(el.dataset.id)));
@@ -93,28 +132,39 @@ async function select(id) {
   if (S.status) renderList();
 }
 
+// 实际在动的关节：任何一帧的目标角和起始姿势差 > 1e-6 rad 的槽位（look = 头的两个关节）
+function movingSlots(p) {
+  return Object.keys(p.start_q).map(Number)
+    .filter((s) => p.frames.some((f) => Math.abs(f.msg.motor_cmd[s].q - p.start_q[String(s)]) > 1e-6));
+}
+
 function renderDetail() {
   const p = S.plan, s = S.summary;
   const sq = p.start_q, tq = p.target_q;
-  const otherSame = (f) => Object.keys(sq).every((k) => k === '29' || k === '30' || Math.abs(f.msg.motor_cmd[Number(k)].q - sq[k]) < 1e-6);
+  const mv = S.moving = movingSlots(p);
+  const jn = (k) => p.joints[String(k)] || String(k);
+  const nOther = Object.keys(sq).length - mv.length;
+  const otherSame = (f) => Object.keys(sq).every((k) => mv.includes(Number(k)) || Math.abs(f.msg.motor_cmd[Number(k)].q - sq[k]) < 1e-6);
   const rows = p.frames.map((f) => `
     <tr data-seq="${f.seq}"><td>${f.seq}</td><td>${f.t.toFixed(2)}</td><td class="l">${f.phase}</td><td>${f.msg.mode_pr}</td>
-    <td>${f1(deg(f.msg.motor_cmd[29].q))}</td><td>${f1(deg(f.msg.motor_cmd[30].q))}</td>
+    ${mv.map((k) => `<td>${f1(deg(f.msg.motor_cmd[k].q))}</td>`).join('')}
     <td class="l">${otherSame(f) ? '<span class="muted">= 起始</span>' : '<span class="err">有变化</span>'}</td></tr>`).join('');
+  const segs = (p.segments || []).map((g, i) => `<div class="mono">${i + 1}. ${esc(g.label || '')} → ${esc(Object.entries(g.targets_deg).map(([k, v]) => `${k} ${f1(v)}°`).join('，'))}
+      · move ${g.move_s} s · hold ${g.hold_s} s · 帧 ${g.frames[0]}–${g.frames[1]}</div>`).join('');
   $('#detail').innerHTML = `
-    <h2>计划 #${p.id} · ${p.action} <span id="d-badge"></span></h2>
+    <h2>计划 #${p.id} · ${esc(p.action)} <span id="d-badge"></span></h2>
     <div class="kv">
-      <div>请求参数</div><div class="mono">${JSON.stringify(p.request)}</div>
-      <div>实际生效</div><div class="mono">yaw ${f1(p.effective.yaw_deg)}°，pitch ${f1(p.effective.pitch_deg)}°，move ${p.effective.move_s} s，hold ${p.effective.hold_s} s，release ${p.effective.release_s} s</div>
-      <div>头俯仰 29</div><div class="mono">${f1(deg(sq['29']))}° → ${f1(deg(tq['29']))}°</div>
-      <div>头偏航 30</div><div class="mono">${f1(deg(sq['30']))}° → ${f1(deg(tq['30']))}°</div>
+      <div>请求参数</div><div class="mono">${esc(JSON.stringify(p.request))}</div>
+      <div>实际生效</div><div class="mono">${esc(fmtParams(p.effective))}</div>
+      ${segs ? `<div>动作段</div><div>${segs}</div>` : ''}
+      ${mv.map((k) => `<div>${esc(jn(k))} ${k}</div><div class="mono">${f1(deg(sq[String(k)]))}° → ${f1(deg(tq[String(k)]))}°（最后一段终点）</div>`).join('')}
       <div>起始姿势来源</div><div>${p.start_pose_source || '—'}</div>
-      <div>报文</div><div class="mono">${p.n_frames} 帧 · ${p.frame_hz} Hz · 共 ${p.duration_s} s · 每帧 13 个关节</div>
+      <div>报文</div><div class="mono">${p.n_frames} 帧 · ${p.frame_hz} Hz · 共 ${p.duration_s} s · 每帧 13 个关节（其中 ${mv.length} 个在动）</div>
       <div>计划文件</div><div class="mono">${s.file}</div>
       <div>发送记录</div><div class="mono">${s.sent_file}<span class="muted">（发送后生成：每行一条实际发出的 LowCmd_）</span></div>
       <div>sha256</div><div class="mono">${s.sha256.slice(0, 16)}…（发送前会重新核对）</div>
     </div>
-    ${p.warnings.length ? `<ul class="warnings">${p.warnings.map((w) => `<li>${w}</li>`).join('')}</ul>` : ''}
+    ${p.warnings.length ? `<ul class="warnings">${p.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
     <div class="actions">
       <button class="go" id="approve">确认无误，开始发送</button>
       <button id="reject">拒绝</button>
@@ -122,12 +172,12 @@ function renderDetail() {
       <progress id="prog" max="${p.n_frames}" value="0"></progress><span class="mono" id="prog-text"></span>
     </div>
     <div class="msg" id="d-msg"></div>
-    <div class="legend"><span style="color:#4f8cff">━ 头俯仰 q（°）</span><span style="color:#37c5a3">━ 头偏航 q（°）</span>
+    <div class="legend">${mv.map((k, i) => `<span style="color:${LINE_COLORS[i % LINE_COLORS.length]}">━ ${esc(jn(k))} q（°）</span>`).join('')}
       <span style="color:#f5a524">┅ 权重 mode_pr/100（右轴 0–1）</span><span class="muted">│ 白线 = 选中帧，蓝线 = 已发送到</span></div>
     <canvas id="chart"></canvas>
     <div id="detail-grid" style="margin-top:10px">
       <div id="frames-wrap"><table>
-        <thead><tr><th>seq</th><th>t (s)</th><th class="l">阶段</th><th>mode_pr</th><th>头俯仰 q°</th><th>头偏航 q°</th><th class="l">其余 11 关节</th></tr></thead>
+        <thead><tr><th>seq</th><th>t (s)</th><th class="l">阶段</th><th>mode_pr</th>${mv.map((k) => `<th>${esc(jn(k))} q°</th>`).join('')}<th class="l">其余 ${nOther} 关节</th></tr></thead>
         <tbody id="frames">${rows}</tbody></table></div>
       <div><div class="muted" style="margin-bottom:6px">第 <span id="f-seq"></span> 帧要发送的 LowCmd_（q 的单位是弧度；// 后是注释，不属于报文，注释里的度数是换算值）</div><pre id="frame-json"></pre></div>
     </div>`;
@@ -189,8 +239,8 @@ function drawChart() {
   const ctx = cv.getContext('2d');
   ctx.scale(dpr, dpr);
   const fr = S.plan.frames, n = fr.length, pad = { l: 40, r: 34, t: 16, b: 18 };
-  const pitch = fr.map((f) => deg(f.msg.motor_cmd[29].q)), yaw = fr.map((f) => deg(f.msg.motor_cmd[30].q));
-  let lo = Math.min(0, ...pitch, ...yaw), hi = Math.max(0, ...pitch, ...yaw);
+  const series = S.moving.map((k) => fr.map((f) => deg(f.msg.motor_cmd[k].q)));
+  let lo = Math.min(0, ...series.flat()), hi = Math.max(0, ...series.flat());
   if (hi - lo < 10) { hi += 5; lo -= 5; }
   const X = (i) => pad.l + (W - pad.l - pad.r) * i / Math.max(1, n - 1);
   const Y = (v) => pad.t + (H - pad.t - pad.b) * (1 - (v - lo) / (hi - lo));
@@ -217,8 +267,7 @@ function drawChart() {
     ctx.setLineDash([]);
   };
   line(fr.map((f) => f.msg.mode_pr / 100), YW, '#f5a524', [4, 3]);
-  line(pitch, Y, '#4f8cff');
-  line(yaw, Y, '#37c5a3');
+  series.forEach((vals, i) => line(vals, Y, LINE_COLORS[i % LINE_COLORS.length]));
   const vline = (i, color) => { ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(X(i), pad.t); ctx.lineTo(X(i), H - pad.b); ctx.stroke(); };
   if (S.summary && S.summary.sent > 0) vline(Math.min(n - 1, S.summary.sent - 1), '#4f8cff');
   vline(S.selFrame, '#ffffff');
@@ -228,9 +277,15 @@ window.addEventListener('resize', drawChart);
 // ---------------------------------------------------------------- 顶部控件
 $('#review').onchange = async (e) => { try { await post('/api/actions/review', { enabled: e.target.checked }); } catch (err) { alert(err.message); } poll(); };
 $('#create').onclick = async () => {
-  const body = { yaw_deg: $('#yaw').value, pitch_deg: $('#pitch').value, move_s: $('#move').value, hold_s: $('#hold').value };
+  const t = tool();
+  if (!t) return;
+  const body = {};
+  for (const p of t.params) {
+    const v = $(`#p-${p.name}`).value;
+    if (v !== '') body[p.name] = v;            // 空 = 用默认值（必填的空着会被后端拒绝）
+  }
   try {
-    const p = await post('/api/actions/look', body);
+    const p = await post(`/api/tools/${encodeURIComponent(t.name)}`, body);
     msg($('#create-msg'), `已生成计划 #${p.id}（${STATUS[p.status]}）${p.warnings.length ? '，有警告，请看详情' : ''}`, true);
     await poll();
     await select(p.id);
@@ -240,5 +295,6 @@ $('#create').onclick = async () => {
   }
 };
 
+loadTools();
 poll();
 setInterval(poll, 400);

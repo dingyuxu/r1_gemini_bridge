@@ -8,7 +8,7 @@
     DEVICE=r1   数字孪生（连着真机）：订阅真机 rt/lowstate 回显姿态，不跑物理（twin/robot.py）；
                 动作报文发布到真机 rt/arm_sdk（twin/sender.py），发送前和发送中做安全检查
 
-两种模式都有动作审核页面 /review（actions/，共用）：生成 look 计划 → 存盘 →（审核）→ 发送；网页 WebSocket 每秒约 30 帧位姿。
+两种模式都有动作审核页面 /review（共用）：选一个动作（tools/）填参数 → 算出全部帧（motion/）→ 存盘 →（审核）→ 发送（execution/）；网页 WebSocket 每秒约 30 帧位姿。
 
     load_r1()                 assets/r1/scene_sim.xml → MjModel + 槽位表（model.py）
        │
@@ -17,7 +17,7 @@
          ArmSdkPublisher      发布 rt/arm_sdk（twin/sender.py）
          TwinRobot            实测关节角 → 3D 姿态；动作的起始姿势和安全检查（twin/robot.py）
        │
-    ActionManager             deliver / get_joint_angles / check_safe 按模式不同（actions/manager.py）
+    ActionManager             deliver / get_joint_angles / check_safe 按模式不同（execution/manager.py）
        │
     create_app(get_frame)     HTTP + WebSocket 服务（server.py）+ 审核接口，监听 ROBOT_VIEW_HOST:ROBOT_VIEW_PORT
 
@@ -34,9 +34,9 @@ import uvicorn
 from dotenv import load_dotenv
 
 from . import config
-from .actions.arm_sdk import ARM_SDK_SLOTS
-from .actions.manager import ActionManager
-from .actions.review_api import build_review_router
+from .execution.manager import ActionManager
+from .execution.review_api import build_review_router
+from .motion.joints import ARM_SDK_SLOTS
 from .model import load_r1
 from .scene_export import export_scene
 from .server import create_app

@@ -9,7 +9,7 @@
            └ mj_step(model, data)  物理：力 → 加速度 → 新 qvel、qpos，time += 2 ms
       睡到下一个 2 ms（REALTIME=True 时）                     ◀── frame()：加锁拷一份 xpos / xquat → 推给浏览器
 
-    动作发送线程（robot_view/actions/manager.py，100 Hz）── receive_arm_sdk(frame)：加锁把一帧报文交给运控替身
+    动作发送线程（robot_view/execution/manager.py，100 Hz）── receive_arm_sdk(frame)：加锁把一帧报文交给运控替身
 
 MjData 同时被几个线程碰，所以 step()、frame()、receive_arm_sdk() 都在同一把锁里；一次 mj_step 只要几十微秒，锁几乎不会等。
 mj_step 自己就会算各 body 的位姿（它包含 mj_forward 的全部工作），不需要另外调 mj_forward。
@@ -65,7 +65,7 @@ class Simulator:
     def receive_arm_sdk(self, msg: dict) -> None:
         """
         收到一条 rt/arm_sdk 的 LowCmd_（相当于真机上的 DDS 订阅回调，收到的只有消息本身）。
-        由动作发送线程（actions/manager.py）每 10 ms 调一次；只是交给运控替身，从下一个物理步开始生效。
+        由动作发送线程（execution/manager.py）每 10 ms 调一次；只是交给运控替身，从下一个物理步开始生效。
         """
         with self.lock:
             self.stand_in.receive_arm_sdk(msg, float(self.data.time))
