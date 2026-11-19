@@ -120,7 +120,10 @@ class ActionManager:
             plans = [dict(p) for p in sorted(self._plans.values(), key=lambda p: -p["id"])]
             return {"review": self.review, "sending": self._sending, "plan_dir": str(self.plan_dir),
                     "frame_hz": config.FRAME_HZ, "target": self.target, "can_send": self.can_send,
-                    "real_robot": self.real_robot, "pose_source": self.pose_source, "plans": plans}
+                    "real_robot": self.real_robot, "pose_source": self.pose_source,
+                    # look 软限位（度），页面上标在输入框旁；超出的部分规划时会被截到限位（look.py）
+                    "look_limits": {"yaw_deg": config.HEAD_YAW_LIMIT_DEG, "pitch_deg": config.HEAD_PITCH_LIMIT_DEG},
+                    "plans": plans}
 
     def load(self, plan_id: int) -> dict:
         """完整计划（含全部帧），从文件读，所以页面上看到的就是文件里的内容。"""

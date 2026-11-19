@@ -22,6 +22,22 @@ const post = (path, data) => api(path, { method: 'POST', headers: { 'Content-Typ
 const badge = (st) => `<span class="badge s-${st}">${STATUS[st] || st}</span>`;
 function msg(el, text, ok) { el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'err'); }
 
+// ---------------------------------------------------------------- look 限位
+// 上下限来自后端 /api/actions 的 look_limits（= actions/config.py 的软限位），对称：-lim ~ +lim。
+// 这里只做标注和提醒；超出的值照样能提交，规划时会被截到限位并在计划里写警告（look.py）
+function renderLookLimits(lims) {
+  if (!lims) return;
+  for (const [id, key, neg, pos] of [['yaw', 'yaw_deg', '向右', '向左'], ['pitch', 'pitch_deg', '抬头', '低头']]) {
+    const lim = lims[key], input = $('#' + id), label = $('#' + id + '-lim');
+    input.min = -lim; input.max = lim;
+    const v = parseFloat(input.value);
+    const over = Number.isFinite(v) && Math.abs(v) > lim;
+    label.textContent = `范围：${f1(-lim)}°（${neg}）~ ${f1(lim)}°（${pos}）` + (over ? `，当前值超出，会被截到 ${f1(Math.sign(v) * lim)}°` : '');
+    label.className = 'lim' + (over ? ' over' : '');
+  }
+}
+for (const id of ['yaw', 'pitch']) $('#' + id).addEventListener('input', () => renderLookLimits(S.status && S.status.look_limits));
+
 // ---------------------------------------------------------------- 轮询
 async function poll() {
   try {
@@ -38,6 +54,7 @@ async function poll() {
   chip.className = 'badge ' + (st.real_robot ? 's-failed' : st.can_send ? 's-sending' : 's-rejected');
   chip.title = st.can_send ? '' : '这个模式下可以生成、存盘、查看计划，但不会发送任何报文';
   $('#real-banner').hidden = !st.real_robot;
+  renderLookLimits(st.look_limits);
   const sp = st.sending != null ? st.plans.find((p) => p.id === st.sending) : null;
   $('#sending-chip').textContent = sp ? `▶ 发送中 #${sp.id}：${sp.sent}/${sp.n_frames} 帧` : '空闲';
   renderList();
