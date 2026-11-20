@@ -4,7 +4,8 @@
 和是哪个动作也无关：动作由 robot_view/tools/ 里的 tool 定义，这里只按 tool 名和参数生成计划。
 
     生成    create_plan(tool 名, 参数)
-              │ get_joint_angles() 读此刻的关节角作为起始姿势 → tools.plan_tool() 校验参数、算出全部帧
+              │ get_joint_angles() 读此刻的关节角作为起始姿势 → tools.plan_tool() 校验参数、算出全部帧、
+              │ 逐帧自碰撞检查（collision，motion/collision.py；不通过 → 拒绝，不存盘）
               │ 写成 PLAN_DIR/<时间>_<编号>_<tool 名>.json，记下文件的 sha256
               ▼
             ┌─ review 开（默认）─▶ 状态"待审核"，什么都不发；在 /review 页面查看每一帧
@@ -16,8 +17,15 @@
               ① 文件的 sha256 和生成时一致（保证发出去的就是审核时看到的那份）
               ② 机器人此刻姿势和计划起始姿势相差 ≤ START_POSE_TOL_DEG（否则第一帧会让关节跳一下）
             发送线程：从文件读帧，按 FRAME_HZ 节奏逐帧调用 deliver(frame["msg"])（完整的 LowCmd_）
-              每条实际发出的消息同时写进发送记录 <计划名>.sent.jsonl（和计划文件同目录）
+              每条实际发出的消息同时写进发送记录 <计划名>.sent.jsonl（和计划文件同目录），
+              同一行还记下发完这条之后立刻读到的实测关节角 measured_q（13 个 arm_sdk 关节，弧度）：
+                仿真 = 物理引擎里的关节角；真机 = 最新一条 rt/lowstate（缓存里取，不等待，不影响 100 Hz 节奏）
+                读不到（真机状态断了）时写 null，不影响发送；安全检查会单独处理断线
+              注意实测比指令天然晚一点：这条指令刚发出去，还没生效；机器人收到后还要按 PD 转过去
               全部发完 → "已完成"（计划最后一帧权重已是 0）
+              发送结束后（不管完成还是中止）按发送记录算跟踪误差，写进计划概要 tracking：
+                每个在动的关节：max_err_deg  全程指令和实测差得最多的一次（move 阶段含延迟，偏大是正常的）
+                              end_err_deg  最后一个 hold 帧时的误差（关节停稳后还差多少 = 实际没转到的部分）
               点"中止" abort() / 发送出错 / 程序退出 → 不再发计划剩下的帧，改发 1 s 的平滑释放：
                 以最后发出的那条为准，只把权重线性降到 0，其余字段不变（官方要求：不能把权重直接置 0）
 
@@ -79,7 +87,8 @@ class ActionManager:
     def __init__(self, deliver: Optional[Callable[[dict], None]], get_joint_angles: Callable[[], np.ndarray],
                  joint_names: dict[int, str], target: str, pose_source: str, plan_dir: Path = config.PLAN_DIR,
                  review: bool = config.REVIEW_BEFORE_SEND, frame_period: float = 1.0 / motion_config.FRAME_HZ,
-                 check_safe: Optional[Callable[[], Optional[str]]] = None, real_robot: bool = False):
+                 check_safe: Optional[Callable[[], Optional[str]]] = None, real_robot: bool = False,
+                 collision=None):
         """
         deliver          : 发出一条 LowCmd_；None = 不能发送
         get_joint_angles : 读此刻的关节角，35 个槽位；读不到时抛异常（比如真机状态断了）
@@ -88,11 +97,16 @@ class ActionManager:
         frame_period     : 两帧之间隔多久（秒）；检查脚本可以传 0，不等待、一口气发完
         check_safe       : 发送前和发送中每帧调用一次；返回字符串 = 有问题，立刻中止并平滑释放（真机用）
         real_robot       : 发送目标是不是真机（审核页面据此显示醒目提示）
+        collision        : 自碰撞检查器（motion.collision.SelfCollisionChecker），每个计划存盘前逐帧检查；
+                           None = 不检查（只给离线检查脚本用）。发给真机时必须有
         """
+        if real_robot and deliver is not None and collision is None:
+            raise ValueError("发送目标是真机时必须带自碰撞检查（collision）")
         self._deliver = deliver
         self._get_q = get_joint_angles
         self._check_safe = check_safe
         self.real_robot = real_robot
+        self._collision = collision
         self._names = joint_names
         self.target = target
         self.pose_source = pose_source
@@ -123,7 +137,21 @@ class ActionManager:
             return {"review": self.review, "sending": self._sending, "plan_dir": str(self.plan_dir),
                     "frame_hz": motion_config.FRAME_HZ, "target": self.target, "can_send": self.can_send,
                     "real_robot": self.real_robot, "pose_source": self.pose_source,
+                    "collision_check": (None if self._collision is None
+                                        else {"min_clearance_cm": round(self._collision.min_clearance * 100, 2)}),
                     "plans": plans}
+
+    def sent_log(self, plan_id: int) -> dict:
+        """发送记录里的实测数据（不含报文，审核页面画"指令 vs 实测"曲线用）。还没发送时 rows 为空。"""
+        summary = self._get(plan_id)
+        path = Path(summary["sent_file"])
+        rows = []
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                e = json.loads(line)
+                rows.append({"source": e["source"], "seq": e["seq"], "phase": e["phase"], "t_send": e["t_send"],
+                             "mode_pr": e["msg"]["mode_pr"], "measured_q": e.get("measured_q")})
+        return {"id": plan_id, "status": summary["status"], "tracking": summary.get("tracking"), "rows": rows}
 
     def load(self, plan_id: int) -> dict:
         """完整计划（含全部帧），从文件读，所以页面上看到的就是文件里的内容。"""
@@ -152,7 +180,7 @@ class ActionManager:
             if not self.review and self.can_send and self._sending is not None:
                 raise ActionError(f"计划 #{self._sending} 还在发送，审核关闭时不能再生成（会立即发送）")
         q = self._read_q()
-        plan = plan_tool(tool, params, {s: float(q[s]) for s in ARM_SDK_SLOTS}, self._names)
+        plan = plan_tool(tool, params, q, self._names, self._collision)
         with self._lock:
             plan_id = self._next_id
             self._next_id += 1
@@ -166,7 +194,9 @@ class ActionManager:
                 "sha256": sha256_of(path), "status": "pending", "request": plan["request"],
                 "effective": plan["effective"], "warnings": plan["warnings"], "n_frames": plan["n_frames"],
                 "duration_s": plan["duration_s"], "sent": 0, "release_frames": 0, "error": None,
+                "min_clearance_cm": (plan["collision"] or {}).get("worst", {}).get("clearance_cm"),
                 "sent_file": str(sent_log_path(path)),
+                "tracking": None,
             }
             self._plans[plan_id] = summary
             review = self.review
@@ -265,6 +295,7 @@ class ActionManager:
         status = "done"
         clock = {"t0": time.perf_counter(), "next": time.perf_counter()}
         last_msg: Optional[dict] = None
+        track: list[tuple[str, dict, Optional[dict]]] = []   # 计划帧的（阶段, 指令角, 实测角），算跟踪误差用
         with open(log_path, "w", encoding="utf-8") as logf:
             try:
                 for f in frames:
@@ -278,7 +309,8 @@ class ActionManager:
                             self._plans[plan_id]["error"] = f"安全检查中止：{reason}"
                         log.warning("计划 #%d 安全检查中止：%s", plan_id, reason)
                         break
-                    self._emit(logf, clock, "plan", f["seq"], f["phase"], f["msg"])
+                    measured = self._emit(logf, clock, "plan", f["seq"], f["phase"], f["msg"])
+                    track.append((f["phase"], f["msg"], measured))
                     last_msg = f["msg"]
                     with self._lock:
                         self._plans[plan_id]["sent"] = f["seq"] + 1
@@ -291,23 +323,57 @@ class ActionManager:
                 n = self._release_from(logf, clock, last_msg)
                 with self._lock:
                     self._plans[plan_id]["release_frames"] = n
+        tracking = self._tracking(track)
         with self._lock:
             self._plans[plan_id]["status"] = status
+            self._plans[plan_id]["tracking"] = tracking
             self._sending = None
             sent = self._plans[plan_id]["sent"]
+        if tracking:
+            log.info("计划 #%d 跟踪误差（度，停稳后 / 全程最大）：%s", plan_id,
+                     "，".join(f"{n} {t['end_err_deg']} / {t['max_err_deg']}" for n, t in tracking.items()))
         log.info("计划 #%d %s（发出计划帧 %d/%d），发送记录 %s", plan_id, STATUS_TEXT[status], sent, len(frames), log_path)
 
-    def _emit(self, logf, clock: dict, source: str, seq: int, phase: str, msg: dict) -> None:
-        """发出一条 LowCmd_，并把它原样写进发送记录；然后按 frame_period 等到下一帧的时刻。"""
+    def _measured(self) -> Optional[dict]:
+        """此刻实测的 13 个 arm_sdk 关节角 {"槽位": 弧度}；读不到（真机状态断了等）返回 None，绝不抛异常。"""
+        try:
+            q = self._get_q()
+            return {str(s): round(float(q[s]), 5) for s in ARM_SDK_SLOTS}
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _tracking(self, track: list) -> Optional[dict]:
+        """按发送记录算每个在动关节的跟踪误差（度）。没有实测数据时返回 None。"""
+        rows = [(ph, msg, m) for ph, msg, m in track if m is not None]
+        if not rows:
+            return None
+        first = rows[0][1]["motor_cmd"]
+        moving = [s for s in ARM_SDK_SLOTS if any(abs(msg["motor_cmd"][s]["q"] - first[s]["q"]) > 1e-6 for _, msg, _ in rows)]
+        holds = [r for r in rows if r[0] == "hold"]
+        end = holds[-1] if holds else None
+        out = {}
+        for s in moving:
+            errs = [abs(np.degrees(msg["motor_cmd"][s]["q"] - m[str(s)])) for _, msg, m in rows if msg["mode_pr"] >= 100]
+            out[self._names.get(s, str(s))] = {
+                "max_err_deg": round(float(max(errs)), 2) if errs else None,
+                "end_err_deg": (round(float(np.degrees(end[1]["motor_cmd"][s]["q"] - end[2][str(s)])), 2) if end else None),
+            }
+        return out
+
+    def _emit(self, logf, clock: dict, source: str, seq: int, phase: str, msg: dict) -> Optional[dict]:
+        """发出一条 LowCmd_，紧接着读实测关节角，一起写进发送记录；然后按 frame_period 等到下一帧的时刻。返回实测角。"""
         self._deliver(msg)
         now = time.perf_counter()
+        measured = self._measured()
         logf.write(json.dumps({"source": source, "seq": seq, "phase": phase,
                                "t_send": round(now - clock["t0"], 4),
                                "wall": datetime.now().isoformat(timespec="milliseconds"),
+                               "measured_q": measured,
                                "msg": msg}, ensure_ascii=False, separators=(",", ":")) + "\n")
         if self._period > 0:                   # 按墙上时钟每 frame_period 发一帧，不累积误差
             clock["next"] += self._period
             time.sleep(max(0.0, clock["next"] - time.perf_counter()))
+        return measured
 
     def _release_from(self, logf, clock: dict, last_msg: dict) -> int:
         """

@@ -27,6 +27,7 @@ from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_, LowState_
 
 from robot_view.motion.joints import ARM_SDK_SLOTS, HEAD_PITCH, HEAD_YAW
 from robot_view.execution.manager import ActionError, ActionManager
+from robot_view.motion.collision import SelfCollisionChecker
 from robot_view.model import load_r1
 from robot_view.pose import lowest_point_z, stand_pose_by_slot
 from robot_view.scene_export import body_poses
@@ -146,7 +147,7 @@ print("\n[3] 发送到 rt/arm_sdk（真机配置的 ActionManager，100 Hz 实�
 tmpdir = Path(tempfile.mkdtemp(prefix="r1_twin_"))
 mgr = ActionManager(deliver=sender.send, get_joint_angles=twin.joint_angles, joint_names=names,
                     target="假机器人", pose_source="真机实测（rt/lowstate）", plan_dir=tmpdir, review=True,
-                    check_safe=twin.check_safe, real_robot=True)
+                    check_safe=twin.check_safe, real_robot=True, collision=SelfCollisionChecker(r1))
 time.sleep(0.2)
 p = mgr.create_plan("look", {"yaw_deg": -20, "pitch_deg": -15, "move_s": 0.5, "hold_s": 0.3})
 plan = json.loads(Path(p["file"]).read_text(encoding="utf-8"))
@@ -164,6 +165,15 @@ check("假机器人收到的每一条 = 计划文件里的 msg（逐字段、按
 check("= 发送记录 .sent.jsonl", got == log)
 check("最后一条权重 0；mode 字段和计划一致", got and got[-1]["mode_pr"] == 0
       and all(g["motor_cmd"][s]["mode"] == fr["msg"]["motor_cmd"][s]["mode"] for g, fr in zip(got, plan["frames"]) for s in range(35)))
+rows = [json.loads(line) for line in Path(st["sent_file"]).read_text(encoding="utf-8").splitlines()]
+mq = [r["measured_q"] for r in rows]
+hold = [r for r in rows if r["phase"] == "hold"]
+check("发送记录每行带实测关节角（来自 rt/lowstate），hold 时实测头偏航 ≈ −20°（假机器人立刻跟随指令）",
+      all(m is not None and len(m) == len(ARM_SDK_SLOTS) for m in mq) and abs(math.degrees(hold[-1]["measured_q"]["30"]) + 20) < 0.5,
+      f"hold 末尾实测偏航 {math.degrees(hold[-1]['measured_q']['30']):+.2f}°")
+tr = st["tracking"]
+check("跟踪误差只列头部两个关节，停稳后 < 0.5°", set(tr) == {"head_pitch", "head_yaw"}
+      and all(abs(t["end_err_deg"]) < 0.5 for t in tr.values()), str(tr))
 
 # ------------------------------------------------------------------ 4
 print("\n[4] 安全检查")

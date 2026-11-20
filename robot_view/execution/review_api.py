@@ -8,6 +8,7 @@
     POST /api/tools/<tool 名>          参数对象，如 {"yaw_deg": 30, "pitch_deg": 10}   生成计划并存盘
                                       （以后 voice_chat 里 LLM 调用 tool 也走这个接口）
     GET  /api/actions/<编号>           一个计划的全部内容（从计划文件读）
+    GET  /api/actions/<编号>/sent      发送记录里的实测关节角和跟踪误差（画"指令 vs 实测"曲线用；还没发送时为空）
     POST /api/actions/<编号>/approve   确认发送（仿真：发给仿真；孪生：发到真机 rt/arm_sdk）
     POST /api/actions/<编号>/reject    拒绝
     POST /api/actions/abort           中止正在发送的计划
@@ -67,6 +68,10 @@ def build_review_router(mgr: ActionManager) -> APIRouter:
     @r.get("/api/actions/{plan_id}")
     def get_plan(plan_id: int) -> dict:
         return call(mgr.load, plan_id)
+
+    @r.get("/api/actions/{plan_id}/sent")
+    def get_sent(plan_id: int) -> dict:
+        return call(mgr.sent_log, plan_id)
 
     @r.post("/api/actions/{plan_id}/approve")
     def approve(plan_id: int) -> dict:

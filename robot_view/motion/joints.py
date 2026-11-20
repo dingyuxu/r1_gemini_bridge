@@ -7,12 +7,11 @@
     kp / kd  写进每一帧报文（arm_sdk.py）；和宇树官方 unitree_sdk2 的
              example/r1/high_level/r1_arm_sdk_dds_example.cpp 里的 KP / KD 表逐项一致（2026-11-18 核对）
 
-方向约定（看模型，2026-11-18 在真机上用 look 验证过头部）：
-    head_yaw   正 = 向左转，负 = 向右转
-    head_pitch 正 = 低头，  负 = 抬头
+方向约定：见文件末尾的 DIRECTION（模型里的方向）和 VERIFIED_ON_ROBOT（真机上核对过的关节）。
+    头部 2026-11-18 在真机上用 look 验证过；右臂 5 个关节 2026-11-20 用 jog_joint 验证过；腰和左臂还没核对。
 
 ⚠ 腰和手臂的软限位暂时等于模型（assets/r1/R1_sim.xml）里的硬限位，限速暂用原项目 movej 的 1 rad/s。
-  加手臂动作前要先在真机上核对每个关节的方向和安全范围，再把这里收紧。
+  自碰撞由 collision.py 逐帧检查（软限位只防关节转过头，不防打到自己）。
 """
 from __future__ import annotations
 
@@ -56,3 +55,32 @@ BY_SLOT: dict[int, Joint] = {j.slot: j for j in JOINTS}
 # 13 个 arm_sdk 关节的槽位：腰偏航、左臂 5、右臂 5、头俯仰、头偏航（= 官方 r1_pub.h 的 ArmSdk::JOINTS）
 ARM_SDK_SLOTS: tuple[int, ...] = tuple(j.slot for j in JOINTS)
 HEAD_PITCH, HEAD_YAW = BY_NAME["head_pitch"].slot, BY_NAME["head_yaw"].slot
+
+# 角度为正时关节在模型里怎么动（2026-11-19 由模型的关节轴和站姿下手的位移算出，调试动作 jog_joint 的页面上会显示）。
+# 真机上核对过、方向和模型一致的关节记在 VERIFIED_ON_ROBOT（核对方法：jog_joint 小幅转动，对照真机和 3D 孪生视图）
+DIRECTION: dict[str, str] = {
+    "waist_yaw":            "正 = 上身向左转（从上往下看逆时针）",
+    "left_shoulder_pitch":  "正 = 手臂向后摆；负 = 向前、向上抬（约 −90° 是前平举）",
+    "left_shoulder_roll":   "正 = 手臂向外侧张开（约 +90° 是侧平举）；负 = 向身体内侧收",
+    "left_shoulder_yaw":    "正 = 上臂外旋（前臂往外转）；负 = 内旋（前臂往身体内侧转）",
+    "left_elbow":           "正 = 前臂往下摆、手臂伸直（约 +90° 伸直）；负 = 前臂往上抬、弯曲（0° 时前臂水平朝前）",
+    "left_wrist_roll":      "绕前臂轴转手腕：从手指往手肘方向看，正 = 逆时针",
+    "right_shoulder_pitch": "正 = 手臂向后摆；负 = 向前、向上抬（约 −90° 是前平举）",
+    "right_shoulder_roll":  "正 = 手臂向身体内侧收；负 = 向外侧张开（约 −90° 是侧平举）",
+    "right_shoulder_yaw":   "正 = 上臂内旋（前臂往身体内侧转）；负 = 外旋（前臂往外转）",
+    "right_elbow":          "正 = 前臂往下摆、手臂伸直（约 +90° 伸直）；负 = 前臂往上抬、弯曲（0° 时前臂水平朝前）",
+    "right_wrist_roll":     "绕前臂轴转手腕：从手指往手肘方向看，正 = 逆时针",
+    "head_pitch":           "正 = 低头；负 = 抬头",
+    "head_yaw":             "正 = 向左转；负 = 向右转",
+}
+VERIFIED_ON_ROBOT: dict[str, str] = {      # 关节名 → 核对日期
+    "head_pitch": "2026-11-18",
+    "head_yaw": "2026-11-18",
+    # 右臂：jog_joint 在真机上逐个转动，真机和 3D 孪生视图方向一致（计划 #3–#23，tmp/action_plans/20261120-15*）
+    "right_shoulder_pitch": "2026-11-20",
+    "right_shoulder_roll": "2026-11-20",
+    "right_shoulder_yaw": "2026-11-20",
+    "right_elbow": "2026-11-20",
+    "right_wrist_roll": "2026-11-20",
+}
+    

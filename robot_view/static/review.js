@@ -5,6 +5,8 @@
 // 选中一个计划时，从 /api/actions/<编号> 读出完整计划（服务端直接读计划文件），画出：
 //   - 动作段列表（每段的目标角、实际时长、帧范围）
 //   - 实际在动的关节的目标角和权重随时间的曲线（按阶段 enable / move / hold / release 分段着色）
+//   - 自碰撞检查：每帧手臂和身体其它部位的最小间隙曲线（红虚线 = 要求的最小间隙）、最危险的一处
+//   - 发送之后：从 /api/actions/<编号>/sent 读发送记录里的实测关节角，在曲线上用同色虚线叠加（指令 vs 实测），并显示跟踪误差
 //   - 逐帧表格：点一行，右边显示这一帧要发送的完整 LowCmd_（mode_pr、mode_machine、35 个 motor_cmd、reserve、crc）
 // "确认发送" / "拒绝" / "中止" 分别调用 approve / reject / abort。
 const $ = (s) => document.querySelector(s);
@@ -13,7 +15,8 @@ const PHASE_COLOR = { enable: '#3a3f4b', move: '#1d2c4a', hold: '#1f3a33', relea
 const LINE_COLORS = ['#4f8cff', '#37c5a3', '#e86bd1', '#9ccc65', '#ff8a65', '#4dd0e1', '#ffd54f', '#b39ddb'];
 const deg = (r) => (r * 180) / Math.PI;
 const f1 = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-const S = { status: null, tools: [], selected: null, plan: null, summary: null, selFrame: 0, lastSent: -1, moving: [] };
+const S = { status: null, tools: [], selected: null, plan: null, summary: null, selFrame: 0, lastSent: -1, moving: [],
+            sent: null, sentKey: null };   // sent = 发送记录里的实测数据；sentKey = 读的是哪个计划的哪个状态
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -26,8 +29,9 @@ const badge = (st) => `<span class="badge s-${st}">${STATUS[st] || st}</span>`;
 function msg(el, text, ok) { el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'err'); }
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-// 参数值的显示：*_deg 带 °，*_s 带 s
+// 参数值的显示：*_deg 带 °，*_s 带 s，字符串（如关节名）原样
 function fmtParam(k, v) {
+  if (typeof v === 'string') return v;
   if (typeof v !== 'number') return `${k}=${JSON.stringify(v)}`;
   if (k.endsWith('_deg')) return `${k.slice(0, -4)} ${f1(v)}°`;
   if (k.endsWith('_s')) return `${k.slice(0, -2)} ${v} s`;
@@ -41,23 +45,33 @@ const tool = () => S.tools.find((t) => t.name === $('#tool').value);
 function renderToolForm() {
   const t = tool();
   if (!t) return;
-  $('#tool-desc').textContent = t.description;
-  $('#tool-form').innerHTML = t.params.map((p) => `
+  $('#tool-desc').textContent = (t.debug ? '【调试，不给 LLM】' : '') + t.description;
+  $('#tool-form').innerHTML = t.params.map((p) => p.kind === 'choice' ? `
+    <label class="f">${esc(p.name)}
+      <select id="p-${esc(p.name)}">${p.choices.map((c) => `<option value="${esc(c)}" ${c === p.default ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+      <small>${esc(p.hint || p.description)}<br><span class="lim" id="lim-${esc(p.name)}"></span></small>
+    </label>` : `
     <label class="f">${esc(p.name)}
       <input type="number" id="p-${esc(p.name)}" step="${p.step}" min="${p.minimum}" max="${p.maximum}"
              value="${p.default ?? 0}" placeholder="${p.required ? '必填' : ''}">
       <small>${esc(p.hint || p.description)}<br><span class="lim" id="lim-${esc(p.name)}"></span></small>
     </label>`).join('');
-  for (const p of t.params) $(`#p-${p.name}`).addEventListener('input', renderRanges);
+  for (const p of t.params) $(`#p-${p.name}`).addEventListener(p.kind === 'choice' ? 'change' : 'input', renderRanges);
   renderRanges();
 }
 
-// 范围提示：clamp 的参数超出时提示会被截到哪；reject 的参数超出时提示会被拒绝
+// 范围提示：clamp 的参数超出时提示会被截到哪；reject 的参数超出时提示会被拒绝；选项参数显示选中项的说明
 function renderRanges() {
   const t = tool();
   if (!t) return;
   for (const p of t.params) {
-    const v = parseFloat($(`#p-${p.name}`).value), label = $(`#lim-${p.name}`);
+    const el = $(`#p-${p.name}`), label = $(`#lim-${p.name}`);
+    if (p.kind === 'choice') {
+      label.textContent = p.choice_hints[p.choices.indexOf(el.value)] || '';
+      label.className = 'lim';
+      continue;
+    }
+    const v = parseFloat(el.value);
     const over = Number.isFinite(v) && (v < p.minimum || v > p.maximum);
     let text = `范围：${p.minimum} ~ ${p.maximum}${p.unit}` + (p.required ? '，必填' : `，默认 ${p.default}${p.unit}`);
     if (over) text += p.out_of_range === 'clamp' ? `；当前值超出，会被截到 ${Math.min(Math.max(v, p.minimum), p.maximum)}${p.unit}` : '；当前值超出，会被拒绝';
@@ -73,7 +87,7 @@ async function loadTools() {
     $('#tool-form').innerHTML = `<div class="err">读取动作列表失败：${esc(e.message)}</div>`;
     return;
   }
-  $('#tool').innerHTML = S.tools.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}</option>`).join('');
+  $('#tool').innerHTML = S.tools.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}${t.debug ? '（调试，不给 LLM）' : ''}</option>`).join('');
   $('#tool').onchange = renderToolForm;
   renderToolForm();
 }
@@ -109,7 +123,7 @@ function renderList() {
   $('#plans').innerHTML = plans.map((p) => `
     <div class="row ${p.id === S.selected ? 'sel' : ''}" data-id="${p.id}">
       <div>#${p.id} ${esc(p.action)} · ${esc(fmtParams(p.effective, true))} ${badge(p.status)}</div>
-      <div class="muted mono">${p.created.slice(11)} · ${p.n_frames} 帧 · ${p.duration_s} s${p.warnings.length ? ` · <span style="color:var(--warn)">${p.warnings.length} 条警告</span>` : ''}</div>
+      <div class="muted mono">${p.created.slice(11)} · ${p.n_frames} 帧 · ${p.duration_s} s${p.min_clearance_cm != null ? ` · 间隙 ≥ ${p.min_clearance_cm} cm` : ''}${p.warnings.length ? ` · <span style="color:var(--warn)">${p.warnings.length} 条警告</span>` : ''}</div>
     </div>`).join('');
   document.querySelectorAll('#plans .row').forEach((el) => el.onclick = () => select(Number(el.dataset.id)));
 }
@@ -118,6 +132,8 @@ function renderList() {
 async function select(id) {
   S.selected = id;
   S.lastSent = -1;
+  S.sent = null;
+  S.sentKey = null;
   try {
     const r = await api(`/api/actions/${id}`);
     S.plan = r.plan;
@@ -145,9 +161,11 @@ function renderDetail() {
   const jn = (k) => p.joints[String(k)] || String(k);
   const nOther = Object.keys(sq).length - mv.length;
   const otherSame = (f) => Object.keys(sq).every((k) => mv.includes(Number(k)) || Math.abs(f.msg.motor_cmd[Number(k)].q - sq[k]) < 1e-6);
+  const col = p.collision;                 // 自碰撞检查报告；null = 没做（离线脚本生成的计划）
   const rows = p.frames.map((f) => `
     <tr data-seq="${f.seq}"><td>${f.seq}</td><td>${f.t.toFixed(2)}</td><td class="l">${f.phase}</td><td>${f.msg.mode_pr}</td>
     ${mv.map((k) => `<td>${f1(deg(f.msg.motor_cmd[k].q))}</td>`).join('')}
+    ${col ? `<td>${col.per_frame_cm[f.seq] >= 10 ? '≥ 10' : col.per_frame_cm[f.seq].toFixed(1)}</td>` : ''}
     <td class="l">${otherSame(f) ? '<span class="muted">= 起始</span>' : '<span class="err">有变化</span>'}</td></tr>`).join('');
   const segs = (p.segments || []).map((g, i) => `<div class="mono">${i + 1}. ${esc(g.label || '')} → ${esc(Object.entries(g.targets_deg).map(([k, v]) => `${k} ${f1(v)}°`).join('，'))}
       · move ${g.move_s} s · hold ${g.hold_s} s · 帧 ${g.frames[0]}–${g.frames[1]}</div>`).join('');
@@ -158,6 +176,9 @@ function renderDetail() {
       <div>实际生效</div><div class="mono">${esc(fmtParams(p.effective))}</div>
       ${segs ? `<div>动作段</div><div>${segs}</div>` : ''}
       ${mv.map((k) => `<div>${esc(jn(k))} ${k}</div><div class="mono">${f1(deg(sq[String(k)]))}° → ${f1(deg(tq[String(k)]))}°（最后一段终点）</div>`).join('')}
+      <div>自碰撞检查</div><div>${col ? `<span class="mono">最小间隙 ${col.worst.clearance_cm} cm（${esc(col.worst.pair.join(' ↔ '))}，${esc(col.worst.where)}），要求 ≥ ${col.min_clearance_cm} cm</span>
+        <div class="muted">起始姿态最小间隙 ${col.start_min_cm} cm · 查了 ${col.pairs_checked} 对部件 · ${esc(col.abort_paths_note)}${col.abort_paths_checked ? `（${col.abort_paths_checked} 条）` : ''}</div>` : '<span class="err">没做</span>'}</div>
+      <div>跟踪误差</div><div id="d-track" class="mono muted">发送后显示（指令和实测差多少度）</div>
       <div>起始姿势来源</div><div>${p.start_pose_source || '—'}</div>
       <div>报文</div><div class="mono">${p.n_frames} 帧 · ${p.frame_hz} Hz · 共 ${p.duration_s} s · 每帧 13 个关节（其中 ${mv.length} 个在动）</div>
       <div>计划文件</div><div class="mono">${s.file}</div>
@@ -173,11 +194,13 @@ function renderDetail() {
     </div>
     <div class="msg" id="d-msg"></div>
     <div class="legend">${mv.map((k, i) => `<span style="color:${LINE_COLORS[i % LINE_COLORS.length]}">━ ${esc(jn(k))} q（°）</span>`).join('')}
-      <span style="color:#f5a524">┅ 权重 mode_pr/100（右轴 0–1）</span><span class="muted">│ 白线 = 选中帧，蓝线 = 已发送到</span></div>
+      <span style="color:#f5a524">┅ 权重 mode_pr/100（右轴 0–1）</span><span class="muted">│ 同色细虚线 = 实测（发送后才有）│ 白线 = 选中帧，蓝线 = 已发送到</span></div>
     <canvas id="chart"></canvas>
+    ${col ? `<div class="legend" style="margin-top:6px"><span style="color:#ef5350">━ 手臂和身体其它部位的最小间隙（cm，10 cm 以上不细算）</span><span style="color:#ef5350">┅ 要求 ≥ ${col.min_clearance_cm} cm</span></div>
+    <canvas id="chart2" style="height:90px"></canvas>` : ''}
     <div id="detail-grid" style="margin-top:10px">
       <div id="frames-wrap"><table>
-        <thead><tr><th>seq</th><th>t (s)</th><th class="l">阶段</th><th>mode_pr</th>${mv.map((k) => `<th>${esc(jn(k))} q°</th>`).join('')}<th class="l">其余 ${nOther} 关节</th></tr></thead>
+        <thead><tr><th>seq</th><th>t (s)</th><th class="l">阶段</th><th>mode_pr</th>${mv.map((k) => `<th>${esc(jn(k))} q°</th>`).join('')}${col ? '<th>间隙 cm</th>' : ''}<th class="l">其余 ${nOther} 关节</th></tr></thead>
         <tbody id="frames">${rows}</tbody></table></div>
       <div><div class="muted" style="margin-bottom:6px">第 <span id="f-seq"></span> 帧要发送的 LowCmd_（q 的单位是弧度；// 后是注释，不属于报文，注释里的度数是换算值）</div><pre id="frame-json"></pre></div>
     </div>`;
@@ -200,10 +223,32 @@ function renderStatus() {
   $('#abort').disabled = s.status !== 'sending';
   $('#prog').value = s.sent;
   $('#prog-text').textContent = `已发送 ${s.sent}/${s.n_frames} 帧` + (s.release_frames ? ` + 平滑释放 ${s.release_frames} 帧` : '');
+  // 发送结束（完成 / 中止 / 失败）后读一次实测数据
+  const key = `${s.id}:${s.status}`;
+  if (['done', 'aborted', 'failed'].includes(s.status) && S.sentKey !== key) {
+    S.sentKey = key;
+    loadSent(s.id);
+  }
   if (s.sent !== S.lastSent) {           // 已发送的行变灰
     document.querySelectorAll('#frames tr').forEach((tr) => tr.classList.toggle('sent', Number(tr.dataset.seq) < s.sent));
     S.lastSent = s.sent;
     drawChart();
+  }
+}
+
+async function loadSent(id) {
+  try {
+    const r = await api(`/api/actions/${id}/sent`);
+    if (S.selected !== id) return;
+    S.sent = r;
+    const tr = r.tracking;
+    $('#d-track').innerHTML = tr ? Object.entries(tr).map(([n, t]) =>
+      `${esc(n)}：停稳后差 ${t.end_err_deg == null ? '—' : f1(t.end_err_deg) + '°'}，全程最大 ${t.max_err_deg == null ? '—' : t.max_err_deg + '°'}`).join('<br>')
+      + '<div class="muted">停稳后 = 最后一个 hold 帧时指令 − 实测（正 = 还没转到）；全程最大含 move 阶段的延迟，偏大正常</div>'
+      : (r.rows.length ? '发送记录里没有实测角度（旧版本发送的计划）' : '还没有发送记录');
+    drawChart();
+  } catch (e) {
+    $('#d-track').textContent = '读取发送记录失败：' + e.message;
   }
 }
 
@@ -268,11 +313,44 @@ function drawChart() {
   };
   line(fr.map((f) => f.msg.mode_pr / 100), YW, '#f5a524', [4, 3]);
   series.forEach((vals, i) => line(vals, Y, LINE_COLORS[i % LINE_COLORS.length]));
+  // 实测（发送记录里的 measured_q，只画计划帧那部分）：同色细虚线
+  if (S.sent && S.sent.rows.length) {
+    const rows = S.sent.rows.filter((r) => r.source === 'plan' && r.measured_q);
+    S.moving.forEach((k, i) => {
+      ctx.strokeStyle = LINE_COLORS[i % LINE_COLORS.length]; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      rows.forEach((r, j) => { const x = X(r.seq), y = Y(deg(r.measured_q[String(k)])); j ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+      ctx.stroke(); ctx.setLineDash([]);
+    });
+  }
   const vline = (i, color) => { ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(X(i), pad.t); ctx.lineTo(X(i), H - pad.b); ctx.stroke(); };
   if (S.summary && S.summary.sent > 0) vline(Math.min(n - 1, S.summary.sent - 1), '#4f8cff');
   vline(S.selFrame, '#ffffff');
+  drawClearance();
 }
 window.addEventListener('resize', drawChart);
+
+// 自碰撞间隙曲线：每帧的最小间隙（cm），红虚线 = 要求的最小间隙
+function drawClearance() {
+  const cv = $('#chart2'), col = S.plan && S.plan.collision;
+  if (!cv || !col) return;
+  const dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const ctx = cv.getContext('2d');
+  ctx.scale(dpr, dpr);
+  const v = col.per_frame_cm, n = v.length, pad = { l: 40, r: 34, t: 8, b: 14 };
+  const lo = Math.min(0, ...v), hi = Math.max(10, ...v);
+  const X = (i) => pad.l + (W - pad.l - pad.r) * i / Math.max(1, n - 1);
+  const Y = (c) => pad.t + (H - pad.t - pad.b) * (1 - (c - lo) / (hi - lo));
+  ctx.fillStyle = '#8b93a7'; ctx.font = '11px sans-serif';
+  [lo, col.min_clearance_cm, hi].forEach((c) => ctx.fillText(c.toFixed(0) + ' cm', 2, Y(c) + 4));
+  ctx.strokeStyle = '#ef5350'; ctx.setLineDash([4, 3]); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(pad.l, Y(col.min_clearance_cm)); ctx.lineTo(W - pad.r, Y(col.min_clearance_cm)); ctx.stroke();
+  ctx.setLineDash([]); ctx.lineWidth = 2;
+  ctx.beginPath(); v.forEach((c, i) => (i ? ctx.lineTo(X(i), Y(c)) : ctx.moveTo(X(i), Y(c)))); ctx.stroke();
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(X(S.selFrame), pad.t); ctx.lineTo(X(S.selFrame), H - pad.b); ctx.stroke();
+}
 
 // ---------------------------------------------------------------- 顶部控件
 $('#review').onchange = async (e) => { try { await post('/api/actions/review', { enabled: e.target.checked }); } catch (err) { alert(err.message); } poll(); };

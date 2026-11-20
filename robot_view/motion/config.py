@@ -14,3 +14,10 @@ RELEASE_S = 1.0
 #   1 = 照原项目（r1_sim/robot/real_robot.py 建消息时给 35 个槽位都设 1）。原项目这样发到真机 R1 实际跑通过，所以用 1
 #   0 = 宇树官方 arm_sdk 示例的写法（R1 C++、G1 / H2 Python 示例都不设置 mode，保持默认 0），在这台机器上没试过
 ARM_SDK_MOTOR_MODE = 1
+
+# 自碰撞检查（collision.py）：每个计划存盘前逐帧检查手臂和身体其它部位的间隙
+MIN_CLEARANCE_M = 0.02       # 至少留 2 cm（部件网格凸包之间的距离，凸包比真实外形大，偏保守）
+CLEARANCE_SLACK_M = 0.005    # 起始姿态本来就比上面近时：允许保持，但最多再靠近 5 mm
+ABORT_CHECK_EVERY = 20       # 每隔多少帧检查一次"从这里中止"的释放路径（20 帧 = 0.2 s）
+PATH_STEP_DEG = 1.5          # 路径上采样的间隔：每个关节每 1.5° 至少一个姿态（中止路径、以及跨度大的相邻两帧之间）
+CLEARANCE_DISTMAX_M = 0.10   # 间隙超过 10 cm 就不细算了（只关心近的），报告里按 10 cm 记

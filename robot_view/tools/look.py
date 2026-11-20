@@ -22,12 +22,12 @@ _YAW = BY_NAME["head_yaw"].limit_deg
 _PITCH = BY_NAME["head_pitch"].limit_deg
 
 
-def _build(p: dict[str, float]) -> list[Segment]:
+def _build(p: dict, start: dict[str, float]) -> list[Segment]:
     return [Segment(targets={"head_pitch": math.radians(p["pitch_deg"]), "head_yaw": math.radians(p["yaw_deg"])},
                     move_s=p["move_s"], hold_s=p["hold_s"], label="转头")]
 
 
-def _summarize(p: dict[str, float], plan: dict) -> dict:
+def _summarize(p: dict, plan: dict) -> dict:
     seg = plan["segments"][0]
     return {"yaw_deg": p["yaw_deg"], "pitch_deg": p["pitch_deg"], "move_s": seg["move_s"], "hold_s": seg["hold_s"],
             "release_s": plan["release_s"]}

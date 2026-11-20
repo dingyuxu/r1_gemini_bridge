@@ -17,6 +17,7 @@
          ArmSdkPublisher      发布 rt/arm_sdk（twin/sender.py）
          TwinRobot            实测关节角 → 3D 姿态；动作的起始姿势和安全检查（twin/robot.py）
        │
+    SelfCollisionChecker      每个计划存盘前逐帧做自碰撞检查（motion/collision.py，两种模式都开）
     ActionManager             deliver / get_joint_angles / check_safe 按模式不同（execution/manager.py）
        │
     create_app(get_frame)     HTTP + WebSocket 服务（server.py）+ 审核接口，监听 ROBOT_VIEW_HOST:ROBOT_VIEW_PORT
@@ -36,6 +37,7 @@ from dotenv import load_dotenv
 from . import config
 from .execution.manager import ActionManager
 from .execution.review_api import build_review_router
+from .motion.collision import SelfCollisionChecker
 from .motion.joints import ARM_SDK_SLOTS
 from .model import load_r1
 from .scene_export import export_scene
@@ -85,10 +87,13 @@ def main() -> None:
         target, pose_source = f"真机 R1（rt/arm_sdk @ {iface}）", "真机实测（rt/lowstate）"
         log.warning("DEVICE=r1：数字孪生，网卡 %s；动作会发布到真机 rt/arm_sdk", iface)
 
+    # 自碰撞检查：每个计划存盘前，用模型逐帧算手臂和身体其它部位的间隙（含 release 和中途中止的释放路径），太近就拒绝
+    collision = SelfCollisionChecker(r1)
+    log.info("自碰撞检查：开（手臂和身体其它部位至少留 %.0f cm，motion/collision.py）", collision.min_clearance * 100)
     actions = ActionManager(deliver=deliver, get_joint_angles=get_joint_angles,
                             joint_names={s: r1.slots[s].actuator for s in ARM_SDK_SLOTS},
                             target=target, pose_source=pose_source,
-                            check_safe=check_safe, real_robot=(device == "r1"))
+                            check_safe=check_safe, real_robot=(device == "r1"), collision=collision)
     log.info("动作审核页面 http://%s:%d/review（发送目标：%s；下发前人工审核：%s；计划文件存于 %s）",
              host, port, target, "开" if actions.review else "关", actions.plan_dir)
 

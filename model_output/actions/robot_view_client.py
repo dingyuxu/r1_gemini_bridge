@@ -15,6 +15,7 @@ Gemini 的 tool call → robot_view 的动作接口。voice_chat 自己不碰 rt
                  它据此用语音告诉用户"已经转过去了" / "等你在审核页面确认" / "做不到，因为…"
 
 这里不会替人点"确认发送"：审核开关由 robot_view 管，人工审核开着时 LLM 发起的动作也必须经过人工确认。
+只转发启动时从声明里拿到的名字：robot_view 的调试动作（如 jog_joint）不在声明里，LLM 就算编出这个名字也会被拒绝。
 不等动作做完就回复：生成计划只要几十毫秒，动作本身要几秒，Gemini 不用干等。
 """
 from __future__ import annotations
@@ -31,6 +32,8 @@ from google.genai import types
 from . import config
 
 log = logging.getLogger("llm.actions")
+
+_ALLOWED: set[str] = set()      # 启动时从 robot_view 声明里拿到的 tool 名；只转发这些
 
 STATUS_TEXT = {"pending": "待审核", "sending": "发送中", "done": "已完成", "rejected": "已拒绝", "aborted": "已中止",
                "failed": "失败"}
@@ -65,6 +68,8 @@ def load_robot_tools() -> list[types.FunctionDeclaration]:
     decls = [types.FunctionDeclaration(name=d["name"], description=d["description"],
                                        parameters=types.Schema(**d["parameters"]))
              for d in body.get("declarations", [])]
+    _ALLOWED.clear()
+    _ALLOWED.update(d.name for d in decls)
     log.info("🦾 已挂动作工具（robot_view %s）：%s", config.ROBOT_VIEW_URL, ", ".join(d.name for d in decls) or "无")
     return decls
 
@@ -89,6 +94,10 @@ def _result_for_llm(summary: dict) -> dict:
 
 async def _call_one(fc: types.FunctionCall) -> types.FunctionResponse:
     args = dict(fc.args or {})
+    if fc.name not in _ALLOWED:                     # 不在声明里的名字一律不转发（调试动作只能在审核页面用）
+        print(f"\n🦾 调用 {fc.name} {args} → 拒绝：不是给 LLM 的动作", flush=True)
+        return types.FunctionResponse(id=fc.id, name=fc.name,
+                                      response={"error": f"{fc.name} is not an available tool"})
     try:
         code, body = await asyncio.to_thread(_http, "POST", f"/api/tools/{fc.name}", args)
     except OSError as e:

@@ -2,13 +2,18 @@
   0) Tool 层：注册表、给 LLM 的函数声明、参数校验（缺必填 / 未知参数 / 不是数字 / 超范围截断或拒绝）
   1) 规划 look：帧数、只有头在动、速度不超限、软限位截断和参数校验
   1b) 通用轨迹层（多段）：段与段首尾相接、没提到的关节保持不动、每个关节按自己的限速延长、软限位截断、非法段报错
+  1c) 调试动作 jog_joint 与自碰撞检查：只动选中的关节、相对实测角度、截到软限位；会碰到身体的计划被拒绝
+      （站姿下右肩 roll +10° 手碰大腿）、反方向可以；单段动作不用查中止路径、多段要查，且能查出"只有中途中止才会碰"的情况；
+      发给真机的 ActionManager 必须带自碰撞检查
   2) 报文格式：每帧是完整的 unitree_hg LowCmd_（5 个字段、35 个 MotorCmd_ × 7 个字段，照原项目的填法），
      数值是 float32 精确值；用 unitree_sdk2py 的 LowCmd_ 序列化再反序列化（不联网），和存的完全一样；
      符合官方"接管 / 释放"要求：第一帧 q = 实测 + 增益 + 权重 1 在同一条消息里；权重只能逐级下降、release 1 s 线性到 0
   3) 存盘、审核与发送：审核开时生成后一帧都不发；确认后发出的消息 = 计划文件 = 发送记录；拒绝 / 审核关；
-     文件被改过、机器人姿势变了时拒绝发送；中止时改发 1 s 平滑释放，最后一条权重 0；孪生模式（deliver=None）只存不发
+     文件被改过、机器人姿势变了时拒绝发送；中止时改发 1 s 平滑释放，最后一条权重 0；孪生模式（deliver=None）只存不发；发送记录每行带实测关节角，发完算出跟踪误差
   4) 在仿真里执行：头跟上目标、release 后回正，身体不晃、手臂和腿不受影响
+  4b) 经 ActionManager 发给仿真：发送记录里有实测关节角、跟踪误差合理
   5) 接收端超时：报文中断后，权重自己降到 0
+  6) voice_chat 侧：只转发声明过的动作（调试动作 jog_joint 不在声明里，LLM 编出这个名字也不转发）
 用法: .venv/bin/python -m checks.check_actions（在仓库根目录）
 全部通过时最后一行是"✅ 全部通过"，退出码 0；否则对应那条打 ❌，退出码 1。
 """
@@ -24,6 +29,7 @@ import numpy as np
 from robot_view.execution.manager import ActionError, ActionManager
 from robot_view.motion import config as c
 from robot_view.motion.arm_sdk import NUM_MOTOR_CMD
+from robot_view.motion.collision import SelfCollisionChecker
 from robot_view.motion.joints import ARM_SDK_SLOTS, BY_NAME, BY_SLOT, HEAD_PITCH, HEAD_SPEED, HEAD_YAW, JOINTS
 from robot_view.motion.planner import Segment, plan_motion
 from robot_view.tools import TOOLS, plan_tool, tool_declarations, tool_ui
@@ -53,10 +59,10 @@ def read_jsonl(path: str) -> list[dict]:
     return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
 
 
-def plan_look(start_q, names, yaw_deg, pitch_deg, move_s=None, hold_s=None) -> dict:
-    """look 计划：走和网页 / LLM 一样的 tool 入口（不给的时长用默认值）。"""
+def plan_look(q35, names, yaw_deg, pitch_deg, move_s=None, hold_s=None) -> dict:
+    """look 计划：走和网页 / LLM 一样的 tool 入口（不给的时长用默认值）。q35 = 35 个槽位的实测关节角。"""
     params = {"yaw_deg": yaw_deg, "pitch_deg": pitch_deg, "move_s": move_s, "hold_s": hold_s}
-    return plan_tool("look", {k: v for k, v in params.items() if v is not None}, start_q, names)
+    return plan_tool("look", {k: v for k, v in params.items() if v is not None}, q35, names)
 
 
 def look(mgr: ActionManager, yaw_deg, pitch_deg, move_s=None, hold_s=None) -> dict:
@@ -82,7 +88,8 @@ others = [s for s in ARM_SDK_SLOTS if s not in (HEAD_PITCH, HEAD_YAW)]
 # ------------------------------------------------------------------ 0
 print("[0] Tool 层")
 decl = {d["name"]: d for d in tool_declarations()}
-check("注册表里有 look；声明和表单描述一一对应", "look" in TOOLS and set(decl) == set(TOOLS) == {u["name"] for u in tool_ui()})
+check("注册表里有 look；给 LLM 的声明 = 注册表里 expose_to_llm 的 tool，表单描述 = 全部 tool",
+      "look" in TOOLS and set(decl) == {n for n, t in TOOLS.items() if t.expose_to_llm} and {u["name"] for u in tool_ui()} == set(TOOLS))
 ld = decl["look"]
 props = ld["parameters"]["properties"]
 check("look 的函数声明：4 个 number 参数，yaw/pitch 必填，范围 = 头部关节软限位",
@@ -92,8 +99,20 @@ check("look 的函数声明：4 个 number 参数，yaw/pitch 必填，范围 = 
       and (props["pitch_deg"]["minimum"], props["pitch_deg"]["maximum"]) == BY_NAME["head_pitch"].limit_deg,
       f"yaw {props['yaw_deg']['minimum']}～{props['yaw_deg']['maximum']}，pitch {props['pitch_deg']['minimum']}～{props['pitch_deg']['maximum']}")
 check("函数声明只用 JSON Schema 通用字段（Gemini / OpenAI 都能直接用）",
-      set(ld) == {"name", "description", "parameters"}
-      and all(set(v) <= {"type", "description", "minimum", "maximum"} for v in props.values()))
+      all(set(d) == {"name", "description", "parameters"}
+          and all(set(v) <= {"type", "description", "minimum", "maximum", "enum"} for v in d["parameters"]["properties"].values())
+          for d in decl.values()))
+ui = {u["name"]: u for u in tool_ui()}
+check("调试动作 jog_joint 不在给 LLM 的声明里，但在审核页面的表单里（标了 debug，排在 LLM 动作后面）",
+      "jog_joint" in TOOLS and "jog_joint" not in decl and ui["jog_joint"]["debug"] is True and ui["look"]["debug"] is False
+      and [u["name"] for u in tool_ui()].index("look") < [u["name"] for u in tool_ui()].index("jog_joint"))
+jp = {p_["name"]: p_ for p_ in ui["jog_joint"]["params"]}
+check("jog_joint 的 joint 是选项参数：13 个 arm_sdk 关节，每个都带\"模型里正方向\"的说明",
+      jp["joint"]["kind"] == "choice" and jp["joint"]["choices"] == [j.name for j in JOINTS]
+      and len(jp["joint"]["choice_hints"]) == 13 and all(h.startswith("模型里") for h in jp["joint"]["choice_hints"]))
+jg = TOOLS["jog_joint"]
+expect_error("选项参数取了不在列表里的值时拒绝", ValueError, lambda: jg.validate({"joint": "left_knee"}))
+expect_error("jog 幅度超过 ±15° 时拒绝（不截断）", ValueError, lambda: jg.validate({"joint": "right_elbow", "delta_deg": 20}))
 lk = TOOLS["look"]
 expect_error("缺必填参数时拒绝", ValueError, lambda: lk.validate({"yaw_deg": 10}))
 expect_error("有未知参数时拒绝", ValueError, lambda: lk.validate({"yaw_deg": 10, "pitch_deg": 0, "roll_deg": 5}))
@@ -111,7 +130,7 @@ check("关节表：13 个槽位 = 官方 arm_sdk 关节，名字 = 模型执行�
 
 # ------------------------------------------------------------------ 1
 print("\n[1] 规划 look(yaw=+30°, pitch=−20°, move 1.5 s, hold 2 s)")
-p = plan_look(start, names, 30, -20, 1.5, 2.0)
+p = plan_look(q0, names, 30, -20, 1.5, 2.0)
 fr = p["frames"]
 expect_n = 1 + round(1.5 * c.FRAME_HZ) + round(2.0 * c.FRAME_HZ) + round(c.RELEASE_S * c.FRAME_HZ)
 check("帧数 = 1 enable + move + hold + release", p["n_frames"] == len(fr) == expect_n, f"{len(fr)} 帧")
@@ -122,7 +141,7 @@ check("其余 11 个上半身关节每一帧都等于起始姿势",
       all(abs(q_of(f, s) - start[s]) < 1e-6 for f in fr for s in others))
 speed = max(abs(math.degrees(q_of(b, k) - q_of(a, k))) * c.FRAME_HZ for a, b in zip(fr, fr[1:]) for k in (29, 30))
 check(f"头的逐帧速度不超过 {HEAD_SPEED:.0f}°/s", speed <= HEAD_SPEED + 1e-3, f"最大 {speed:.1f}°/s")
-p2 = plan_look(start, names, 120, 50, 0.3, 0)
+p2 = plan_look(q0, names, 120, 50, 0.3, 0)
 check("超出软限位被截断并给出警告",
       p2["effective"]["yaw_deg"] == BY_NAME["head_yaw"].limit_deg[1] and p2["effective"]["pitch_deg"] == BY_NAME["head_pitch"].limit_deg[1]
       and sum("超出范围" in w for w in p2["warnings"]) == 2, "; ".join(p2["warnings"][:2]))
@@ -131,7 +150,7 @@ check("转得太快时 move_s 被自动延长并给出警告",
 check("计划里记录了动作段：1 段，目标 = 生效的 yaw / pitch，帧范围覆盖 move + hold",
       len(p["segments"]) == 1 and p["segments"][0]["targets_deg"] == {"head_pitch": -20.0, "head_yaw": 30.0}
       and p["segments"][0]["frames"] == [1, len(fr) - round(c.RELEASE_S * c.FRAME_HZ) - 1])
-expect_error("没有这个 tool 时报 KeyError", KeyError, lambda: plan_tool("fly", {}, start, names))
+expect_error("没有这个 tool 时报 KeyError", KeyError, lambda: plan_tool("fly", {}, q0, names))
 
 # ------------------------------------------------------------------ 1b
 print("\n[1b] 通用轨迹层：左臂 当前 → A → B（两段）")
@@ -172,6 +191,52 @@ check("超出关节软限位被截到限位并给出警告",
 expect_error("未知关节名时拒绝", ValueError, lambda: plan_motion(start, [Segment({"left_knee": 0.1}, 1.0)]))
 expect_error("move_s ≤ 0 时拒绝", ValueError, lambda: plan_motion(start, [Segment({"head_yaw": 0.1}, 0.0)]))
 expect_error("没有动作段时拒绝", ValueError, lambda: plan_motion(start, []))
+
+# ------------------------------------------------------------------ 1c
+print("\n[1c] 调试动作 jog_joint 与自碰撞检查（模型站姿：右手离右大腿约 3.9 cm）")
+checker = SelfCollisionChecker(r1)
+JS = {n: BY_NAME[n].slot for n in ("right_shoulder_pitch", "right_shoulder_roll", "head_pitch")}
+pj = plan_tool("jog_joint", {"joint": "right_shoulder_pitch", "delta_deg": 10}, q0, names, checker)
+moved_slots = {s for s in ARM_SDK_SLOTS if any(abs(q_of(f, s) - start[s]) > 1e-6 for f in pj["frames"])}
+check("jog 只动选中的那个关节，目标 = 实测角度 + 10°，生效参数写明起止角度",
+      moved_slots == {JS["right_shoulder_pitch"]} and abs(pj["effective"]["delta_deg"] - 10) < 1e-3
+      and abs(pj["effective"]["from_deg"] - math.degrees(start[JS["right_shoulder_pitch"]])) < 0.01,
+      f"{pj['effective']['from_deg']}° → {pj['effective']['to_deg']}°")
+check("计划里带自碰撞检查报告：通过，每帧都有间隙值，单段动作不用查中止路径",
+      pj["collision"]["ok"] and len(pj["collision"]["per_frame_cm"]) == pj["n_frames"]
+      and pj["collision"]["abort_paths_checked"] == 0 and "单段直线" in pj["collision"]["abort_paths_note"],
+      f"最小间隙 {pj['collision']['worst']['clearance_cm']} cm（{' ↔ '.join(pj['collision']['worst']['pair'])}）")
+q_near = q0.copy()
+q_near[JS["head_pitch"]] = math.radians(25)
+pc = plan_tool("jog_joint", {"joint": "head_pitch", "delta_deg": 10}, q_near, names, checker)
+check("jog 超出关节软限位时截到限位并给出警告", abs(pc["effective"]["to_deg"] - BY_NAME["head_pitch"].limit_deg[1]) < 1e-3
+      and any("软限位" in w for w in pc["warnings"]), pc["warnings"][0] if pc["warnings"] else "")
+try:
+    plan_tool("jog_joint", {"joint": "right_shoulder_roll", "delta_deg": 10}, q0, names, checker)
+    check("站姿下右肩 roll +10°（往里收）手会碰到大腿：计划被拒绝", False, "没有被拒绝")
+except ValueError as e:
+    check("站姿下右肩 roll +10°（往里收）手会碰到大腿：计划被拒绝", "自碰撞" in str(e) and "right_wrist_roll_link" in str(e), str(e))
+pr = plan_tool("jog_joint", {"joint": "right_shoulder_roll", "delta_deg": -10}, q0, names, checker)
+check("反方向 −10°（往外张开）可以，照样能核对这个关节的方向", pr["collision"]["ok"])
+pl = plan_look(q0, names, 30, 10)
+pl_c = plan_tool("look", {"yaw_deg": 30, "pitch_deg": 10}, q0, names, checker)
+check("look 只查头和两只手臂之间的部件对（手臂没动，别的间隙不变），且帧和不查时完全一样",
+      pl_c["collision"]["ok"] and pl_c["collision"]["pairs_checked"] == 12 and pl_c["frames"] == pl["frames"]
+      and pl["collision"] is None, f"查了 {pl_c['collision']['pairs_checked']} 对")
+R = math.radians
+Z = {"right_shoulder_pitch": R(-60), "right_shoulder_roll": R(-10), "right_shoulder_yaw": R(30), "right_elbow": R(90)}
+X = {"right_shoulder_pitch": R(15), "right_shoulder_roll": R(-10), "right_shoulder_yaw": R(60), "right_elbow": R(90)}
+pm = plan_motion(start, [Segment(Z, 2.0, 0.0, "到 Z"), Segment(X, 2.0, 0.5, "到 X"), Segment(Z, 2.0, 0.0, "回 Z")])
+rm = checker.check(pm["frames"], q0)
+check("多段动作会查中途中止的释放路径：计划本身每帧都安全（≥ 2 cm），但从中间某帧中止、手臂沿直线回站姿时会碰到右胯 → 拒绝",
+      min(rm["per_frame_cm"]) >= c.MIN_CLEARANCE_M * 100 and not rm["ok"] and rm["worst"]["phase"] == "abort_release"
+      and rm["abort_paths_checked"] > 0, f"计划帧最小 {min(rm['per_frame_cm'])} cm；{rm.get('violation', '')}")
+try:
+    ActionManager(deliver=lambda m: None, get_joint_angles=lambda: q0.copy(), joint_names=names, target="真机",
+                  pose_source="测试", real_robot=True)
+    check("发给真机的 ActionManager 不带自碰撞检查时拒绝创建", False)
+except ValueError as e:
+    check("发给真机的 ActionManager 不带自碰撞检查时拒绝创建", True, str(e))
 
 # ------------------------------------------------------------------ 2
 # 宇树官方 example/r1/high_level/r1_arm_sdk_dds_example.cpp 的 KP / KD 表（2026-11-18 核对），按槽位写死在这里，
@@ -222,7 +287,7 @@ sent: list[dict] = []
 pose = {"q": q0.copy()}
 tmpdir = Path(tempfile.mkdtemp(prefix="r1_plans_"))
 mgr = ActionManager(deliver=sent.append, get_joint_angles=lambda: pose["q"].copy(), joint_names=names,
-                    target="记录器", pose_source="测试", plan_dir=tmpdir, review=True, frame_period=0.0)
+                    target="记录器", pose_source="测试", plan_dir=tmpdir, review=True, frame_period=0.0, collision=checker)
 s = look(mgr, 30, -20, 1.5, 2.0)
 time.sleep(0.05)
 on_disk = json.loads(Path(s["file"]).read_text(encoding="utf-8"))
@@ -237,6 +302,15 @@ check("确认发送后全部发完，状态\"已完成\"", st["status"] == "done
 check("发出去的消息 = 计划文件里每帧的 msg", sent == [f["msg"] for f in on_disk["frames"]])
 check("发送记录 .sent.jsonl 一条不少，内容和发出去的完全一样", [e["msg"] for e in log1] == sent
       and all(e["source"] == "plan" for e in log1), f"{len(log1)} 行，{Path(st['sent_file']).name}")
+check("发送记录每一行都带实测关节角 measured_q（13 个 arm_sdk 关节，这里是记录器的固定姿态）",
+      all(set(e["measured_q"]) == {str(x) for x in ARM_SDK_SLOTS} and abs(e["measured_q"]["30"] - q0[30]) < 1e-4 for e in log1))
+tr1 = st["tracking"]
+check("发送结束后算出跟踪误差：只列在动的头部两个关节；姿态不动时停稳误差 = 指令 − 起始（俯仰 −20°、偏航 +30°）",
+      set(tr1) == {"head_pitch", "head_yaw"} and abs(tr1["head_pitch"]["end_err_deg"] - (-20 - math.degrees(q0[29]))) < 0.05
+      and abs(tr1["head_yaw"]["end_err_deg"] - (30 - math.degrees(q0[30]))) < 0.05, str(tr1))
+sl = mgr.sent_log(s["id"])
+check("sent_log() 返回实测数据给审核页面（不含报文）", len(sl["rows"]) == len(log1) and "msg" not in sl["rows"][0]
+      and sl["rows"][0]["measured_q"] == log1[0]["measured_q"] and sl["tracking"] == tr1)
 try:
     mgr.approve(s["id"])
     check("已完成的计划不能再发", False)
@@ -272,7 +346,7 @@ pose["q"] = q0.copy()
 
 sent.clear()
 slow = ActionManager(deliver=sent.append, get_joint_angles=lambda: pose["q"].copy(), joint_names=names,
-                     target="记录器", pose_source="测试", plan_dir=tmpdir, review=True, frame_period=0.002)
+                     target="记录器", pose_source="测试", plan_dir=tmpdir, review=True, frame_period=0.002, collision=checker)
 s6 = look(slow, 30, 0)
 slow.approve(s6["id"])
 time.sleep(0.1)
@@ -295,7 +369,8 @@ check("发送记录包含计划帧 + 释放帧，和实际发出的一致", [e["
 
 print("\n[3b] 孪生模式（deliver=None，对真机只读）")
 twin = ActionManager(deliver=None, get_joint_angles=lambda: q0.copy(), joint_names=names,
-                     target="真机（未启用）", pose_source="静态站姿", plan_dir=tmpdir, review=True, frame_period=0.0)
+                     target="真机（未启用）", pose_source="静态站姿", plan_dir=tmpdir, review=True, frame_period=0.0,
+                     collision=checker)
 t1 = look(twin, 30, -20, 1.5, 2.0)
 t1_plan = json.loads(Path(t1["file"]).read_text(encoding="utf-8"))
 check("同样能生成并存盘，帧和仿真模式算出来的一样（只差元数据）",
@@ -316,7 +391,7 @@ sim.reset()
 for _ in range(500):                                # 先站 1 s
     sim.step()
 q = sim.joint_angles()
-p = plan_look({s: float(q[s]) for s in ARM_SDK_SLOTS}, names, 40, -20, 1.5, 2.0)
+p = plan_look(q, names, 40, -20, 1.5, 2.0)
 per = round(1 / c.FRAME_HZ / sim_c.TIMESTEP)
 hold_err = worst_tilt = worst_other = 0.0
 q_start = q.copy()
@@ -340,6 +415,31 @@ check("全程身体倾斜 < 3°", worst_tilt < 3, f"最大 {worst_tilt:.2f}°")
 check("手臂、腰、腿全程偏离起始 < 2°（只有头在动）", worst_other < 2, f"最大 {worst_other:.2f}°")
 check("动作结束后 arm_sdk 权重为 0", sim.stand_in.arm_w == 0.0)
 
+print("\n[4b] 经 ActionManager 发给仿真：发送记录里的实测角度跟着动作走，跟踪误差合理")
+for _ in range(500):
+    sim.step()
+
+
+def deliver_and_step(m):                # 每条消息之后推进 10 ms 物理，和真实的 100 Hz 节奏一致
+    sim.receive_arm_sdk(m)
+    for _ in range(per):
+        sim.step()
+
+
+simmgr = ActionManager(deliver=deliver_and_step, get_joint_angles=sim.joint_angles, joint_names=names, target="仿真",
+                       pose_source="仿真实测", plan_dir=tmpdir, review=False, frame_period=0.0, collision=checker)
+ss = simmgr.create_plan("jog_joint", {"joint": "right_elbow", "delta_deg": 10})
+simmgr.wait(10)
+st_s = simmgr._get(ss["id"])
+log_s = read_jsonl(st_s["sent_file"])
+el = str(BY_NAME["right_elbow"].slot)
+hold_rows = [e for e in log_s if e["phase"] == "hold"]
+moved = math.degrees(hold_rows[-1]["measured_q"][el] - log_s[0]["measured_q"][el])
+tr_s = st_s["tracking"]["right_elbow"]
+check("实测肘关节在 hold 时比起始多转了约 10°（误差 < 2°）", st_s["status"] == "done" and abs(moved - 10) < 2, f"实测转了 {moved:+.1f}°")
+check("跟踪误差：停稳后 < 2°，全程最大 < 10°（move 阶段实测比指令晚一点）",
+      abs(tr_s["end_err_deg"]) < 2 and tr_s["max_err_deg"] < 10, f"停稳后 {tr_s['end_err_deg']:+.2f}°，全程最大 {tr_s['max_err_deg']}°")
+
 # ------------------------------------------------------------------ 5
 print("\n[5] 接收端超时")
 sim.receive_arm_sdk(p["frames"][200]["msg"])      # 一条权重 100 的消息，然后再也不发
@@ -350,6 +450,50 @@ for _ in range(round((sim_c.ARM_SDK_TIMEOUT_S + 1 / sim_c.ARM_SDK_FADE_RATE) / s
     sim.step()
 check(f"{sim_c.ARM_SDK_TIMEOUT_S} s 内保持最后一条，之后权重降到 0", w_mid == 1.0 and sim.stand_in.arm_w == 0.0,
       f"0.5 s 时 {w_mid}，之后 {sim.stand_in.arm_w}")
+
+# ------------------------------------------------------------------ 6
+print("\n[6] voice_chat 侧只转发声明过的动作（不连网：替换掉 HTTP 函数）")
+import asyncio  # noqa: E402
+
+from google.genai import types as gtypes  # noqa: E402
+
+from model_output.actions import robot_view_client as rvc  # noqa: E402
+
+http_calls: list[tuple] = []
+
+
+def fake_http(method, path, body=None):
+    http_calls.append((method, path, body))
+    if path == "/api/tools":
+        return 200, {"declarations": tool_declarations()}
+    return 200, {"id": 1, "status": "pending", "effective": {}, "duration_s": 1.0, "warnings": []}
+
+
+class FakeSession:
+    def __init__(self):
+        self.sent = []
+
+    async def send_tool_response(self, *, function_responses):
+        self.sent.extend(function_responses)
+
+
+real_http = rvc._http
+rvc._http = fake_http
+try:
+    decls = rvc.load_robot_tools()
+    sess = FakeSession()
+    call = gtypes.LiveServerToolCall(function_calls=[
+        gtypes.FunctionCall(id="a", name="look", args={"yaw_deg": 10, "pitch_deg": 0}),
+        gtypes.FunctionCall(id="b", name="jog_joint", args={"joint": "right_elbow", "delta_deg": 10})])
+    asyncio.run(rvc.handle_tool_call(sess, call))
+finally:
+    rvc._http = real_http
+posts = [c_ for c_ in http_calls if c_[0] == "POST"]
+check("启动时只拿到给 LLM 的声明（look），没有 jog_joint", [d.name for d in decls] == ["look"])
+check("LLM 调 look 照常转发；编出 jog_joint 时不发 HTTP、直接回错误",
+      posts == [("POST", "/api/tools/look", {"yaw_deg": 10, "pitch_deg": 0})]
+      and sess.sent[0].response.get("status") == "pending" and "not an available tool" in sess.sent[1].response.get("error", ""),
+      f"转发 {len(posts)} 次；jog_joint → {sess.sent[1].response}")
 
 print()
 if failed:
