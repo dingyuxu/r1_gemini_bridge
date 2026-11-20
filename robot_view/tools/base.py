@@ -1,5 +1,5 @@
 """
-Tool 的定义：一个 Tool = 名字 + 描述 + 参数表 + build(参数, 起始姿态) → 动作段列表。
+Tool 的定义：一个 Tool = 名字 + 描述 + 参数表 + build(参数, 上下文) → 动作段列表。
 
 参数表同时用于三处，保证 LLM、网页、后端看到的范围是同一份：
     declaration()   给 LLM 的函数声明（JSON Schema 子集：type / description / minimum / maximum / enum / required，
@@ -18,11 +18,20 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 from ..motion.planner import Segment
 
 Value = Union[float, str]
+
+
+@dataclass
+class BuildContext:
+    """plan_tool 交给 build / summarize 的上下文。"""
+    start: dict[str, float]               # 13 个 arm_sdk 关节此刻的实测角度 {关节名: 弧度}
+    q35: Any                              # 此刻实测的 35 个槽位关节角（IK、自碰撞检查要全部关节）
+    checker: Any = None                   # motion.collision.SelfCollisionChecker；None = 离线脚本，不做自碰撞检查
+    notes: dict = field(default_factory=dict)   # build 可以往这里写额外信息（如 IK 误差），summarize 再取出来
 
 
 @dataclass(frozen=True)
@@ -53,10 +62,10 @@ class Tool:
     name: str
     description: str                                                     # 给 LLM 看（英文）；调试 tool 可以写中文
     params: tuple[Param, ...]
-    build: Callable[[dict[str, Value], dict[str, float]], list[Segment]]
-    # build(校验后的参数, 起始姿态 {关节名: 弧度，13 个 arm_sdk 关节的实测值}) → 动作段
-    summarize: Optional[Callable[[dict[str, Value], dict], dict]] = field(default=None)
-    # summarize(校验后的参数, plan_motion 的结果) → 计划里的 "effective"（实际生效的参数，含被延长后的时长）；
+    build: Callable[[dict[str, Value], BuildContext], list[Segment]]
+    # build(校验后的参数, 上下文) → 动作段；做不到（如 IK 无解、每个解都会碰到身体）时抛 ValueError 说明原因
+    summarize: Optional[Callable[[dict[str, Value], dict, BuildContext], dict]] = field(default=None)
+    # summarize(校验后的参数, plan_motion 的结果, 上下文) → 计划里的 "effective"（实际生效的参数，含被延长后的时长）；
     # 不给时 effective = 校验后的参数
     expose_to_llm: bool = True                                           # False = 只在审核页面用（调试）
 

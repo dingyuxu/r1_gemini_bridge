@@ -21,16 +21,16 @@ import math
 from ..motion.joints import BY_NAME, DIRECTION, JOINTS, VERIFIED_ON_ROBOT
 from ..motion.planner import Segment
 from . import config
-from .base import Param, Tool
+from .base import BuildContext, Param, Tool
 
 
-def _build(p: dict, start: dict[str, float]) -> list[Segment]:
+def _build(p: dict, ctx: BuildContext) -> list[Segment]:
     name = p["joint"]
-    return [Segment(targets={name: start[name] + math.radians(p["delta_deg"])}, move_s=p["move_s"], hold_s=p["hold_s"],
+    return [Segment(targets={name: ctx.start[name] + math.radians(p["delta_deg"])}, move_s=p["move_s"], hold_s=p["hold_s"],
                     label=f"{name} {p['delta_deg']:+g}°")]
 
 
-def _summarize(p: dict, plan: dict) -> dict:
+def _summarize(p: dict, plan: dict, ctx: BuildContext) -> dict:
     name = p["joint"]
     seg = plan["segments"][0]
     frm = math.degrees(plan["start_q"][str(BY_NAME[name].slot)])

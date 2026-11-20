@@ -3,6 +3,7 @@ Tool 层：给 LLM（voice_chat 通过 HTTP 调用）和 /review 页面用的动
 
     base.py     Tool / Param 定义：参数校验、给 LLM 的函数声明、给页面的表单描述
     look.py     look（转头看）
+    point.py    point_right（右手指向某个方向：IK 求解 + 逐个候选做自碰撞检查）
     jog.py      jog_joint（调试：单关节小幅转动，核对真机方向；不给 LLM）
     config.py   各 tool 的默认值
 
@@ -24,11 +25,12 @@ from typing import Optional
 
 from ..motion.joints import ARM_SDK_SLOTS, BY_SLOT
 from ..motion.planner import plan_motion
-from .base import Param, Tool
+from .base import BuildContext, Param, Tool
 from .jog import JOG
 from .look import LOOK
+from .point import POINT_RIGHT
 
-TOOLS: dict[str, Tool] = {t.name: t for t in (LOOK, JOG)}
+TOOLS: dict[str, Tool] = {t.name: t for t in (LOOK, POINT_RIGHT, JOG)}
 
 __all__ = ["TOOLS", "Param", "Tool", "get_tool", "plan_tool", "tool_declarations", "tool_ui"]
 
@@ -61,13 +63,14 @@ def plan_tool(name: str, params: dict, q_start, names: dict[int, str], checker=N
     tool = get_tool(name)
     checked, warnings = tool.validate(params)
     start_q = {s: float(q_start[s]) for s in ARM_SDK_SLOTS}
-    motion = plan_motion(start_q, tool.build(checked, {BY_SLOT[s].name: v for s, v in start_q.items()}))
+    ctx = BuildContext(start={BY_SLOT[s].name: v for s, v in start_q.items()}, q35=q_start, checker=checker)
+    motion = plan_motion(start_q, tool.build(checked, ctx))
     collision = None
     if checker is not None:
         collision = checker.check(motion["frames"], q_start)
         if not collision["ok"]:
             raise ValueError(collision["violation"] + "（计划没有存盘，换个角度或方向再试）")
-    effective = tool.summarize(checked, motion) if tool.summarize else checked
+    effective = tool.summarize(checked, motion, ctx) if tool.summarize else checked
     return {
         "action": tool.name,
         "request": dict(params),

@@ -5,6 +5,7 @@
   1c) 调试动作 jog_joint 与自碰撞检查：只动选中的关节、相对实测角度、截到软限位；会碰到身体的计划被拒绝
       （站姿下右肩 roll +10° 手碰大腿）、反方向可以；单段动作不用查中止路径、多段要查，且能查出"只有中途中止才会碰"的情况；
       发给真机的 ActionManager 必须带自碰撞检查
+  1d) point_right：给 LLM 的声明、只动右臂 4 个关节、独立正运动学验证指向误差、超范围截断、指不到时拒绝、方向网格全部可达
   2) 报文格式：每帧是完整的 unitree_hg LowCmd_（5 个字段、35 个 MotorCmd_ × 7 个字段，照原项目的填法），
      数值是 float32 精确值；用 unitree_sdk2py 的 LowCmd_ 序列化再反序列化（不联网），和存的完全一样；
      符合官方"接管 / 释放"要求：第一帧 q = 实测 + 增益 + 权重 1 在同一条消息里；权重只能逐级下降、release 1 s 线性到 0
@@ -12,6 +13,7 @@
      文件被改过、机器人姿势变了时拒绝发送；中止时改发 1 s 平滑释放，最后一条权重 0；孪生模式（deliver=None）只存不发；发送记录每行带实测关节角，发完算出跟踪误差
   4) 在仿真里执行：头跟上目标、release 后回正，身体不晃、手臂和腿不受影响
   4b) 经 ActionManager 发给仿真：发送记录里有实测关节角、跟踪误差合理
+  4c) point_right 在仿真里执行：停稳后实测姿态的手指向目标方向，身体不晃
   5) 接收端超时：报文中断后，权重自己降到 0
   6) voice_chat 侧：只转发声明过的动作（调试动作 jog_joint 不在声明里，LLM 编出这个名字也不转发）
 用法: .venv/bin/python -m checks.check_actions（在仓库根目录）
@@ -238,6 +240,65 @@ try:
 except ValueError as e:
     check("发给真机的 ActionManager 不带自碰撞检查时拒绝创建", True, str(e))
 
+# ------------------------------------------------------------------ 1d
+print("\n[1d] point_right：IK 求解 + 自碰撞检查")
+import mujoco  # noqa: E402
+
+from robot_view.motion.ik import direction as point_dir  # noqa: E402
+from robot_view.tools import config as tool_c  # noqa: E402
+
+fk_d = mujoco.MjData(r1.model)
+B_TORSO = mujoco.mj_name2id(r1.model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+B_HAND = mujoco.mj_name2id(r1.model, mujoco.mjtObj.mjOBJ_BODY, "right_wrist_roll_link")
+
+
+def hand_dir_err(q35, az, el) -> float:
+    """独立用正运动学算：右手轴线（wrist_roll_link 局部 x）和目标方向（上身坐标系）的夹角，度。"""
+    fk_d.qpos[:] = r1.model.qpos0
+    r1.write_joint_angles(fk_d, np.asarray(q35, dtype=float))
+    mujoco.mj_kinematics(r1.model, fk_d)
+    ax = fk_d.xmat[B_TORSO].reshape(3, 3).T @ fk_d.xmat[B_HAND].reshape(3, 3)[:, 0]
+    return math.degrees(math.acos(max(-1.0, min(1.0, float(ax @ point_dir(az, el))))))
+
+
+pd = decl["point_right"]["parameters"]
+check("point_right 给 LLM：必填方位角 / 仰角，范围 = 配置（−90～+20°，−20～+45°）",
+      pd["required"] == ["azimuth_deg", "elevation_deg"]
+      and (pd["properties"]["azimuth_deg"]["minimum"], pd["properties"]["azimuth_deg"]["maximum"]) == tool_c.POINT_AZIMUTH_RANGE
+      and (pd["properties"]["elevation_deg"]["minimum"], pd["properties"]["elevation_deg"]["maximum"]) == tool_c.POINT_ELEVATION_RANGE)
+pp = plan_tool("point_right", {"azimuth_deg": -45, "elevation_deg": 10}, q0, names, checker)
+arm4 = {BY_NAME[n].slot for n in ("right_shoulder_pitch", "right_shoulder_roll", "right_shoulder_yaw", "right_elbow")}
+moved_p = {s_ for s_ in ARM_SDK_SLOTS if any(abs(q_of(f, s_) - start[s_]) > 1e-6 for f in pp["frames"])}
+q_end = q0.copy()
+for s_ in ARM_SDK_SLOTS:
+    q_end[s_] = pp["target_q"][str(s_)]
+err_fk = hand_dir_err(q_end, -45, 10)
+check("指向 (−45°, +10°)：只动右臂 4 个关节（腕 roll 不动），独立正运动学验证手的轴线误差 < 1°",
+      moved_p <= arm4 and len(moved_p) >= 3 and err_fk < 1.0, f"动了 {len(moved_p)} 个关节，误差 {err_fk:.2f}°，{pp['effective']['ik']}")
+check("计划带自碰撞报告且通过，生效参数写明 IK 误差和 4 个关节角",
+      pp["collision"]["ok"] and pp["effective"]["pointing_err_deg"] < 1 and len(pp["effective"]["joints_deg"]) == 4)
+pc2 = plan_tool("point_right", {"azimuth_deg": 60, "elevation_deg": 0}, q0, names, checker)
+check("方位角超范围（+60° 往左）截到 +20° 并给出警告", pc2["effective"]["azimuth_deg"] == tool_c.POINT_AZIMUTH_RANGE[1]
+      and any("超出范围" in w for w in pc2["warnings"]), pc2["warnings"][0])
+expect_error("指不到的方向（+20°, +45°：上臂会碰到头）被拒绝并说明原因", ValueError,
+             lambda: plan_tool("point_right", {"azimuth_deg": 20, "elevation_deg": 45}, q0, names, checker))
+expect_error("没有自碰撞检查器时不做指向", ValueError,
+             lambda: plan_tool("point_right", {"azimuth_deg": -45, "elevation_deg": 10}, q0, names, None))
+grid_bad, grid_err, grid_n = [], 0.0, 0
+for g_el in (-20, 0, 20, 40):
+    for g_az in (-90, -60, -30, 0, 15):
+        grid_n += 1
+        try:
+            g = plan_tool("point_right", {"azimuth_deg": g_az, "elevation_deg": g_el, "hold_s": 0}, q0, names, checker)
+            qe = q0.copy()
+            for s_ in ARM_SDK_SLOTS:
+                qe[s_] = g["target_q"][str(s_)]
+            grid_err = max(grid_err, hand_dir_err(qe, g_az, g_el))
+        except ValueError as e:
+            grid_bad.append(((g_az, g_el), str(e)[:40]))
+check(f"范围内方向网格（{grid_n} 个，每 30° / 20°）全部可达、通过自碰撞检查，独立验证指向误差 < 1°",
+      not grid_bad and grid_err < 1.0, f"最大误差 {grid_err:.2f}°" + (f"；不行的：{grid_bad}" if grid_bad else ""))
+
 # ------------------------------------------------------------------ 2
 # 宇树官方 example/r1/high_level/r1_arm_sdk_dds_example.cpp 的 KP / KD 表（2026-11-18 核对），按槽位写死在这里，
 # 防止改关节表（motion/joints.py）时不小心改了增益
@@ -440,6 +501,22 @@ check("实测肘关节在 hold 时比起始多转了约 10°（误差 < 2°）",
 check("跟踪误差：停稳后 < 2°，全程最大 < 10°（move 阶段实测比指令晚一点）",
       abs(tr_s["end_err_deg"]) < 2 and tr_s["max_err_deg"] < 10, f"停稳后 {tr_s['end_err_deg']:+.2f}°，全程最大 {tr_s['max_err_deg']}°")
 
+print("\n[4c] point_right 在仿真里执行：停稳后实测姿态的手确实指向目标方向")
+for _ in range(500):
+    sim.step()
+sp_ = simmgr.create_plan("point_right", {"azimuth_deg": -60, "elevation_deg": 20, "hold_s": 1.0})
+simmgr.wait(15)
+st_p = simmgr._get(sp_["id"])
+log_p = read_jsonl(st_p["sent_file"])
+q_hold = sim.joint_angles().copy()
+last_hold = [e for e in log_p if e["phase"] == "hold"][-1]["measured_q"]
+for k_, v_ in last_hold.items():
+    q_hold[int(k_)] = v_
+err_sim = hand_dir_err(q_hold, -60, 20)
+check("发送完成；hold 末尾的实测关节角算出来，手指向 (−60°, +20°) 的误差 < 5°",
+      st_p["status"] == "done" and err_sim < 5, f"误差 {err_sim:.1f}°；跟踪误差 {st_p['tracking']}")
+check("全程身体倾斜 < 3°（抬手不会把机器人带倒）", tilt_deg(sim.data.qpos) < 3, f"结束时 {tilt_deg(sim.data.qpos):.2f}°")
+
 # ------------------------------------------------------------------ 5
 print("\n[5] 接收端超时")
 sim.receive_arm_sdk(p["frames"][200]["msg"])      # 一条权重 100 的消息，然后再也不发
@@ -489,7 +566,9 @@ try:
 finally:
     rvc._http = real_http
 posts = [c_ for c_ in http_calls if c_[0] == "POST"]
-check("启动时只拿到给 LLM 的声明（look），没有 jog_joint", [d.name for d in decls] == ["look"])
+check("启动时只拿到给 LLM 的声明（look、point_right），没有 jog_joint",
+      [d.name for d in decls] == [d["name"] for d in tool_declarations()] and "jog_joint" not in [d.name for d in decls],
+      ", ".join(d.name for d in decls))
 check("LLM 调 look 照常转发；编出 jog_joint 时不发 HTTP、直接回错误",
       posts == [("POST", "/api/tools/look", {"yaw_deg": 10, "pitch_deg": 0})]
       and sess.sent[0].response.get("status") == "pending" and "not an available tool" in sess.sent[1].response.get("error", ""),

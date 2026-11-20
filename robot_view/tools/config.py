@@ -13,3 +13,9 @@ JOG_DEFAULT_DELTA_DEG = 10.0
 JOG_DEFAULT_JOINT = "right_shoulder_pitch"
 JOG_DEFAULT_MOVE_S = 1.5       # 10° 用 1.5 s，约 7°/s，很慢
 JOG_DEFAULT_HOLD_S = 1.0       # 到位后停 1 s，方便对照真机和 3D 视图，之后 1 s 交还运控
+
+# point_right（右手指向）
+POINT_AZIMUTH_RANGE = (-90.0, 20.0)     # 方位角（度）：0 = 正前方，负 = 向右；向左再多右手要横过身体
+POINT_ELEVATION_RANGE = (-20.0, 45.0)   # 仰角（度）：0 = 水平，正 = 向上；再高上臂靠近头
+POINT_DEFAULT_MOVE_S = 5.0              # 抬手用的时间（大动作会按手臂限速自动延长）
+POINT_DEFAULT_HOLD_S = 2.0              # 指着停多久

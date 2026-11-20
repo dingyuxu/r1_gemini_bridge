@@ -88,10 +88,11 @@ SYSTEM_PROMPT = (
 )
 # 动作提示：robot_view 连上、挂了动作工具时用 MOTION_PROMPT，否则用 NO_MOTION_PROMPT
 MOTION_PROMPT = (
-    " You can move your head with the look tool: positive yaw_deg turns left, negative turns right; "
-    "positive pitch_deg looks down, negative looks up; angles are relative to straight ahead, "
-    "and the head returns to forward by itself after the hold time. "
-    "Call look when the user asks you to look or turn somewhere; do not call it unprompted. "
+    " You can move with the motion tools: look turns your head (positive yaw_deg = left, positive pitch_deg = down); "
+    "point_right points your right arm in a direction relative to your body (azimuth_deg 0 = straight ahead, "
+    "negative = to your right, positive = to your left; elevation_deg positive = up). "
+    "Angles are relative to your own body, and the head or arm returns to its resting pose by itself afterwards. "
+    "Call a motion tool only when the user asks you to look, turn, point or show a direction; do not call it unprompted. "
     "Base what you say on the tool result: if its status is pending, the motion is waiting for a human to "
     "confirm it on the review page and you have not moved yet; if it returns an error, say briefly why you cannot."
 )
