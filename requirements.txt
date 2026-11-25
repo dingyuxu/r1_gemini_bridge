@@ -1,4 +1,6 @@
 google-genai>=1.30.0
+# er2_live_client.py 直接用 websockets 的 asyncio 接口（websockets.asyncio，13.0 起有；实测 16.1.1）。google-genai 自己也依赖它
+websockets>=13
 opencv-python>=4.9
 sounddevice>=0.4.6
 # numpy 2.3 起不再支持 Python 3.10（会退回源码编译）；本项目固定用 Python 3.10，见下面 cyclonedds 的说明

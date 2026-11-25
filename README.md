@@ -24,6 +24,8 @@ cp .env.example .env
 
 用 `GEMINI_MODEL=` 指定模型。验证连通性：`.venv/bin/python -m checks.check_api`。
 
+`LIVE_MODEL=er2` 可以把 voice_chat 连的模型换成 Gemini Robotics-ER 2 的 Live 模型（它只出文字，语音仍由上表的 Gemini Live 念，见第 6 节）；默认 `gemini`，即上表的后端。
+
 ### 宇树 SDK（连真机的麦克风/扬声器/相机需要）
 
 SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不打补丁：
@@ -93,12 +95,49 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不
 3. 某个方向会碰到身体时计划直接被拒绝（比如站姿下右肩 roll +10° 手会碰大腿），用反方向即可
 4. 把结果告诉开发者，记进 `robot_view/motion/joints.py` 的 `VERIFIED_ON_ROBOT`；方向对不上的关节先不要做动作
 
+## 6. ER2 Live：经 Cloud Run 代理用 Gemini Robotics-ER 2 的流式模型
+
+模型由 Cloud Run 上的代理 `er2-live-proxy` 固定为 `gemini-robotics-er-2-streaming-preview`，只输出文字；代理由另一边维护，这里只有客户端。两种用法：
+
+- **在 voice_chat 里用**：`.env` 里设 `LIVE_MODEL=er2`（默认 `gemini`），照常启动 `voice_chat.py`。和 Gemini Live 的差别见下面
+- **单独用**：`er2_live_client.py`，直接用 WebSocket 的客户端模块（一问一答、带图、按实时流推帧），用法和协议上的注意点见该文件开头
+
+两种用法握手时都要这两个凭据：
+
+| 凭据 | 怎么给 |
+|---|---|
+| Google 身份令牌（Cloud Run 的 IAM 校验） | 客户端每次建连前自己跑 `gcloud auth print-identity-token`，不用手动取。账号要有这个服务的调用权限（`roles/run.invoker`，由服务端那边授予）；它不是 gcloud 当前账号时，先 `gcloud auth login <有权限的账号>`，再设 `ER2_PROXY_ACCOUNT=<有权限的账号>`（这一项可以写进 `.env`） |
+| 代理 token（代理自己校验的共享 token，不是 Gemini API key） | 环境变量 `ER2_PROXY_TOKEN`。**只放在 shell 的环境变量里，不要写进 `.env`、代码或提交记录** |
+
+```bash
+export ER2_PROXY_ACCOUNT=<有权限的账号>
+export ER2_PROXY_TOKEN="$(gcloud secrets versions access latest --secret=er2-live-proxy-token --project=unitree-511107 --account="$ER2_PROXY_ACCOUNT")"
+.venv/bin/python -m checks.check_er2_live              # 离线（本机假代理）+ 在线（真的连代理：pong、记得上文、图片指点、推帧后提问、重连）
+.venv/bin/python -m checks.check_er2_live --offline    # 只跑离线，不需要凭据
+.venv/bin/python voice_chat.py                         # .env 里 LIVE_MODEL=er2 时，用的也是这两个凭据
+```
+
+握手被拒时，客户端的报错会说明是哪一层拒的：HTTP 403、以及带 `WWW-Authenticate: Bearer` 响应头的 HTTP 401，都是 Cloud Run 不认这个身份令牌（换账号，或找服务端那边授权）；其余的 HTTP 401 是代理 token 不对。
+
+### `LIVE_MODEL=er2` 和 Gemini Live 的差别
+
+麦克风音频、相机画面、Google 搜索、动作工具都是同一套代码（SDK 的 Live 会话），只是连到代理上。不一样的地方：
+
+- **语音是 Gemini Live 念的**：ER2 只输出文字（要语音输出会被服务端拒绝）。回答打印在终端，同时交给上面配置的 Gemini Live（`GEMINI_BACKEND` / `GEMINI_MODEL`，音色 `VOICE`）原样念出来（`model_output/tts.py`），所以两边的登录都要有效；Gemini 那边连不上时只有文字、不念。会话开着时，从交出文字到出第一块音频约 0.7 s。Gemini Live 不是专门的语音合成：实测新会话的第一句约 1/10 会念两遍，之后的句子约 3% 音频被截短，代码里分别用"新会话先念一句不要的热身"和"音频太短就重念一次"兜着（重念时听到的是半句 + 完整的一句），详见该文件开头
+- **中文语音识别差**：用 macOS 合成的中文语音测，一种音色完全没有反应，另一种转写错字很多（意思大致能猜对）；英文正常。真人说中文还没有测。中文文字输入正常，所以 `R1_MIC=dds`（固件 ASR 文字）可以绕开它的语音识别（这条路没有实测）
+- **最长 60 分钟**：单个连接到 Cloud Run 的上限会被断开，程序退出，要重新启动
+
+> 状态（2026-11-24）：`check_er2_live` 离线、在线两部分都通过。按实时流推帧后要隔一会儿再提问：实测推完马上问，18 次只对 6 次；隔 1.5 s 再问，18 次全对（`ask(realtime=True)` 默认会等够 1.5 s）。
+>
+> `LIVE_MODEL=er2` 的 voice_chat：用合成语音代替麦克风、真的 Mac 摄像头跑通过（英文问答、看着画面回答、用真实的动作声明发起 look / point_right 并根据结果回话）。语音播报：加"热身"和"截短重念"之前的版本端到端跑通过（半双工问答、全双工插话、空闲后换会话，播出的音频听写后和 ER2 的原文一致，只有新会话的第一句念了两遍）；加上这两条之后只用假的 Gemini Live 验证过处理逻辑（`checks/check_tts.py`），还没有对真实服务跑过。还没有测：真人对着麦克风说话、真的扬声器出声、`DEVICE=r1`、连着 robot_view 把动作做出来。
+
 ## 文件说明
 
 | 文件 | 作用 |
 |---|---|
-| `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工；启动时从 robot_view 读动作工具（读不到就只聊天） |
-| `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂 |
+| `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工；启动时从 robot_view 读动作工具（读不到就只聊天）；`LIVE_MODEL` 选连 Gemini Live 还是 ER2 的 Live 模型（见第 6 节） |
+| `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂；`live_model()` 读 `LIVE_MODEL`，`make_er2_client()` 把 SDK 指到代理 `er2-live-proxy` 上（`LIVE_MODEL=er2` 时用） |
+| `er2_live_client.py` | Gemini Robotics-ER 2 的 Live（流式）模型客户端，经 Cloud Run 代理 `er2-live-proxy`，直接用 WebSocket（不经 google-genai SDK），只有文字输出（见第 6 节）。`Er2LiveClient`：建连（取身份令牌 → 握手 → setup）；`ask()` 一问一答、可带一张图；`send_frame()` 推画面帧，`ask(realtime=True)` 离最后一帧至少 1.5 s 才发问题；`send()` / `receive()` 收发原始 Live API 消息；连接被关闭抛 `Er2LiveClosed`，下一次调用自动重新建连（新会话）。`parse_json_answer()` 去掉回答外面的 ``` 围栏再按 JSON 解析。`voice_chat.py` 的 `LIVE_MODEL=er2` 走的是 SDK（`gemini_client.make_er2_client()`），只借用这里的取身份令牌和握手被拒的说明 |
 | `dds_compat.py` | `warm_up_dds_types()`：启动时在主线程预热宇树 SDK 的 DDS 消息类型，规避 cyclonedds 0.10.2 多线程首次初始化的竞态（否则相机 `VideoClient` 和扬声器 `AudioClient` 同时创建会报 `'NoneType' object has no attribute 'SupportsBasic'`）；`voice_chat.py` 的 `main()` 开头调用 |
 | `ingestion/audio/pump.py` | 通用 PCM 源 → Gemini 推送循环 `pump_pcm_to_gemini`（半双工时发静音帧保持流连续）；Mac 麦克风与 R1 组播麦克风共用 |
 | `ingestion/audio/mac/` | Mac 麦克风采集：`config.py` 采样参数，`source.py` `MacMicSource`（PortAudio 回调 → asyncio 队列） |
@@ -107,7 +146,8 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不
 | `ingestion/camera/pump.py` | 通用摄像头源 → Gemini 推送循环 `pump_video_to_gemini`（按 `VIDEO_FPS` 取最新一帧 JPEG，无新帧不发；可选 `VIDEO_DUMP_DIR` 落盘）；Mac 摄像头与 R1 前置相机共用 |
 | `ingestion/camera/mac/` | Mac 摄像头采集：`config.py` 设备/尺寸/质量，`source.py` `MacCameraSource`（后台线程抓帧 → 最新一帧 JPEG） |
 | `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
-| `model_output/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列；函数调用（tool_call）→ `on_tool_call` 后台执行 |
+| `model_output/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列；函数调用（tool_call）→ `on_tool_call` 后台执行；`LIVE_MODEL=er2` 时每轮结束把回答文字交给 `speak`（语音合成） |
+| `model_output/tts.py` | `LiveTts`：把一段文字交给 Gemini Live 原样念出来，音频进扬声器队列；`LIVE_MODEL=er2` 时用它播报 ER2 的文字回答。会话常开复用、新会话先热身、音频被截短就重念、用户插话时取消、断线重连 |
 | `model_output/actions/` | LLM 发起的机器人动作：`load_robot_tools()` 启动时 `GET /api/tools` 把 robot_view 的动作变成 Gemini 函数声明；`handle_tool_call()` 把 Gemini 的调用 `POST /api/tools/<名字>` 交给 robot_view，再把结果（计划编号、状态、实际生效参数、警告 / 错误）回给 Gemini。不替人点确认、不等动作做完；`config.py` robot_view 地址（读 `ROBOT_VIEW_HOST/PORT`）和 HTTP 超时 |
 | `model_output/audio/mac/` | Mac 扬声器播放循环 |
 | `model_output/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
@@ -121,6 +161,8 @@ SDK 以 git 子模块形式放在 `unitree_sdk2_python/`，用官方原版，不
 | `robot_view/sim/` | 本地仿真专用：`config.py` 物理步长 / PD 增益 / 扶正力矩 / 仿真接收端超时，`stand_in.py` `StandIn` 运控替身（26 个关节 PD 拉向站姿 + 骨盆虚拟扶正力矩 + 按权重叠加收到的 arm_sdk 报文），`simulator.py` `Simulator` 物理线程（每 2 ms `mj_step`，按真实时间节奏）+ `frame()` 给网页取最新一帧 + `receive_arm_sdk()` 收报文 |
 | `checks/` | 检查脚本，手动运行，运行时代码不依赖它们；在仓库根目录用 `.venv/bin/python -m checks.<脚本名>` 运行 |
 | `checks/check_api.py` | Gemini 连通性检查（会真的调一次 API） |
+| `checks/check_er2_live.py` | ER2 Live 客户端检查：离线部分在本机起一个假代理，按 `er2-live-proxy` 的行为回消息（不需要凭据）；在线部分真的连代理（需要 `ER2_PROXY_TOKEN` 和有调用权限的 gcloud 登录，`--offline` 跳过；`--image <文件>` 再用一张真实图片问一句） |
+| `checks/check_tts.py` | ER2 文字回答的语音播报检查（离线，不需要凭据，不出声）：Gemini Live 换成假的，按脚本回正常 / 截短 / 不出声 / 断线等情况，验证 `LiveTts` 的处理、接收循环把回答文字交给它、voice_chat 里的插话处理 |
 | `checks/check_r1_mic.py` | R1 麦克风链路检查（连真机、只读）：DDS 话题列表 + 组播音频 + ASR 文字 |
 | `checks/check_mujoco_model.py` | MuJoCo 模型检查（离线）：加载 R1 模型，打印槽位表，断言槽位布局与真机一致、按槽位读写关节角正确 |
 | `checks/check_sim.py` | 本地仿真检查（离线，不开网页）：对照组电机不出力应瘫倒；运控替身跑 10 s 应站稳（倾斜 / 下沉 / 漂移 / 关节误差）；计算速度够实时 |

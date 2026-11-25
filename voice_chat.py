@@ -5,6 +5,10 @@
     DEVICE=r1    R1 麦克风 ──► Gemini Live ──► Gemini 语音 ──► R1 扬声器；R1 前置相机
                  R1_MIC=pcm  组播原始音频流（需麦克风处于唤醒模式；默认）
                  R1_MIC=dds  固件 ASR 文字（rt/audio_msg）
+    LIVE_MODEL=gemini  上面的 Gemini Live（默认）
+    LIVE_MODEL=er2     换成 Gemini Robotics-ER 2 的 Live 模型（经 Cloud Run 代理 er2-live-proxy，见 README 第 6 节）：
+                       麦克风、相机、动作、搜索照旧。它只输出文字，所以回答再交给上面的 Gemini Live 原样念出来
+                       （model_output/tts.py）：麦克风 ──► ER2 ──► 文字 ──► Gemini Live 念 ──► 扬声器
 
 动作：启动时从 robot_view（python -m robot_view，另一个进程）读动作列表，作为函数声明交给 Gemini；
      Gemini 调用（如 look 转头）时经 HTTP 交给 robot_view 规划 / 审核 / 发送（model_output/actions/）。
@@ -16,7 +20,7 @@
 
 验证点:
   1. 能听懂中文/英文
-  2. 用语音回答（不是文字）
+  2. 用语音回答（不是文字；LIVE_MODEL=er2 时文字是 ER2 出的，语音是 Gemini Live 念的）
   3. 你插话时它会停下来听
   4. 多轮之间有记忆
   5. "往左看一下" → 调用 look，robot_view 审核页面出现计划
@@ -29,9 +33,11 @@ import os
 
 from dotenv import load_dotenv
 from google.genai import types
+from websockets.exceptions import InvalidStatus
 
 load_dotenv(".env")
-from gemini_client import make_client, model_name  # noqa: E402
+from er2_live_client import handshake_error  # noqa: E402
+from gemini_client import ER2_MODEL, live_model, make_client, make_er2_client, model_name  # noqa: E402
 from ingestion.audio import PcmSource, pump_pcm_to_gemini  # noqa: E402
 from ingestion.audio.mac import MacMicSource  # noqa: E402
 from ingestion.audio.r1.dds import R1AsrSource, pump_asr_text_to_gemini  # noqa: E402
@@ -39,7 +45,7 @@ from ingestion.audio.r1.pcm import R1MicSource  # noqa: E402
 from ingestion.camera import CameraSource, pump_video_to_gemini  # noqa: E402
 from ingestion.camera.mac import MacCameraSource  # noqa: E402
 from ingestion.camera.r1 import R1CameraSource  # noqa: E402
-from model_output import receive_from_gemini  # noqa: E402
+from model_output import LiveTts, receive_from_gemini  # noqa: E402
 from model_output.actions import handle_tool_call, load_robot_tools  # noqa: E402
 from model_output.audio.mac import play_to_mac_speaker  # noqa: E402
 from model_output.audio.r1 import play_to_r1_speaker  # noqa: E402
@@ -49,6 +55,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefm
 log = logging.getLogger("voice")
 
 OUT_RATE = 24000   # Gemini 返回语音的采样率
+
+# ---- Live 模型（.env 里的 LIVE_MODEL）----
+#   gemini : GEMINI_BACKEND / GEMINI_MODEL 指定的 Gemini Live，用语音回答
+#   er2    : Gemini Robotics-ER 2 的 Live 模型，经 Cloud Run 代理 er2-live-proxy（凭据见 README 第 6 节）。麦克风、相机、
+#            动作工具、Google 搜索照旧；它只输出文字，回答交给上面的 Gemini Live 原样念出来（所以 Gemini 后端也要能用）
+LIVE_MODEL = live_model()
 
 # ---- 设备选择（唯一开关：.env 里的 DEVICE）----
 #   mac : Mac 麦克风(音频流) + Mac 扬声器 + Mac 摄像头
@@ -76,7 +88,7 @@ VIDEO_FPS = float(os.getenv("VIDEO_FPS", "1"))   # 发给 Gemini 的帧率；1 f
 VIDEO_DUMP_DIR = os.getenv("VIDEO_DUMP_DIR", "").strip()
 ASR_MIN_CONF = float(os.getenv("ASR_MIN_CONF", "0.6"))
 ROBOT_IFACE = os.getenv("ROBOT_IFACE", "eth0")
-VOICE = os.getenv("VOICE", "Kore")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
+VOICE = os.getenv("VOICE", "Puck")          # Puck/Charon/Kore/Fenrir/Aoede/Leda/Orus/Zephyr
 
 SYSTEM_PROMPT = (
     "You are the voice of a Unitree R1 humanoid robot. "
@@ -112,6 +124,7 @@ class VoiceChat:
         self.audio_end = 0.0        # 已排队音频预计播完的时刻（不含尾部静音）
         self.pcm_mic: PcmSource | None = None     # MacMicSource 或 R1MicSource（音频流路径）
         self.r1_asr: R1AsrSource | None = None    # 固件 ASR 文字路径
+        self.tts: LiveTts | None = None           # LIVE_MODEL=er2：把 ER2 的文字回答念出来
 
     # ---------- 麦克风（半双工门控，注入给各输入源的 pump）----------
     def _is_speaking(self) -> bool:
@@ -154,10 +167,24 @@ class VoiceChat:
         """用户插话：立即解除半双工静音。（清空扬声器队列由接收器放 None 哨兵完成）"""
         self.speaking_until = 0.0
         self.audio_end = 0.0
+        if self.tts:
+            self.tts.cancel()
+
+    def _on_user_speech(self):
+        """
+        LIVE_MODEL=er2：ER2 听到用户说话了。这时语音合成还在念上一句，就是用户插话——停下来听。
+        （ER2 那边上一轮已经结束，不会报 interrupted，所以要自己判断；半双工下念的时候麦克风是静音的，走不到这里）
+        """
+        if self.tts and (self.tts.speaking or self._is_speaking()):
+            log.info("⏹  你打断了它")
+            self.tts.cancel()
+            self._on_barge_in()
 
     # ---------- 主流程 ----------
     async def run(self):
-        client = make_client()
+        er2 = LIVE_MODEL == "er2"
+        # er2 的 Client 要先跑一次 gcloud 取身份令牌（阻塞），放到线程里
+        client = await asyncio.to_thread(make_er2_client) if er2 else make_client()
         from location import get_location
         loc = await asyncio.to_thread(get_location)
         # 动作工具：从 robot_view 读函数声明；没开 robot_view 时为空，只聊天
@@ -168,13 +195,13 @@ class VoiceChat:
         if robot_tools:
             tools.append(types.Tool(function_declarations=robot_tools))
         config = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
+            response_modalities=["TEXT"] if er2 else ["AUDIO"],   # ER2 的 Live 模型只能输出文字，要 AUDIO 会被拒绝
             tools=tools,
             system_instruction=types.Content(parts=[types.Part(text=prompt)]),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             # 不设 language_code：支持多语言，让模型按每轮用户说的语言自动选择回复语言
-            speech_config=types.SpeechConfig(
+            speech_config=None if er2 else types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE)
                 ),
@@ -188,9 +215,13 @@ class VoiceChat:
                 )
             ),
         )
-        model = model_name()
+        model = ER2_MODEL if er2 else model_name()
         mic_desc = f"r1/{R1_MIC}" if DEVICE == "r1" else "mac"
-        log.info("device=%s mic=%s voice=%s half_duplex=%s", DEVICE, mic_desc, VOICE, HALF_DUPLEX)
+        log.info("live=%s device=%s mic=%s voice=%s half_duplex=%s", LIVE_MODEL, DEVICE, mic_desc, VOICE, HALF_DUPLEX)
+        if er2:
+            # ER2 只输出文字 → 交给 Gemini Live（GEMINI_BACKEND / GEMINI_MODEL）原样念出来，音频进同一个扬声器队列
+            self.tts = LiveTts(make_client(), model_name(), VOICE, self.spk_q)
+            log.info("LIVE_MODEL=er2：这个模型只输出文字，回答由 %s 念出来", model_name())
         log.info("Connecting to %s ...", model)
         async with client.aio.live.connect(model=model, config=config) as session:
             tasks = [
@@ -198,9 +229,13 @@ class VoiceChat:
                     session, self.spk_q,
                     on_interrupted=self._on_interrupted,
                     on_tool_call=(lambda tc: handle_tool_call(session, tc)) if robot_tools else None,
+                    speak=self.tts.speak if self.tts else None,
+                    on_user_speech=self._on_user_speech if self.tts else None,
                 )),
                 asyncio.create_task(self.speaker_loop()),
             ]
+            if self.tts:
+                tasks.append(asyncio.create_task(self.tts.run()))
             cam = self._make_camera()
             if cam:
                 cam.start()
@@ -239,7 +274,13 @@ class VoiceChat:
 
 
 async def _amain():
-    await VoiceChat().run()
+    try:
+        await VoiceChat().run()
+    except InvalidStatus as e:
+        if LIVE_MODEL != "er2":
+            raise
+        # 握手被拒：代理前面还有一层 Cloud Run 的身份校验，两层都可能拒，handshake_error 会说明是哪一层
+        raise SystemExit(f"LIVE_MODEL=er2 连不上代理：{handshake_error(e.response)}") from None
 
 
 def main():
