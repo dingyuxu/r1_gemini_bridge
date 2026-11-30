@@ -19,3 +19,8 @@ POINT_AZIMUTH_RANGE = (-90.0, 20.0)     # 方位角（度）：0 = 正前方，�
 POINT_ELEVATION_RANGE = (-20.0, 45.0)   # 仰角（度）：0 = 水平，正 = 向上；再高上臂靠近头
 POINT_DEFAULT_MOVE_S = 5.0              # 抬手用的时间（大动作会按手臂限速自动延长）
 POINT_DEFAULT_HOLD_S = 2.0              # 指着停多久
+
+# point_at（右手指向画面里的物体；方向范围和 hold 默认值同 point_right）
+POINT_AT_MOVE_S = 5.0                   # 抬手用的时间，固定（不给模型调）：慢一点，旁边的人看得清、也不吓人
+POINT_AT_DISTANCE_RANGE = (0.2, 20.0)   # 物体离相机的距离（米）：模型估的，超范围截断 + warning
+POINT_AT_MIN_REACH_M = 0.6              # 物体离右肩至少这么远：手臂伸直时肩到手尖约 0.47 m，再近手会碰到它

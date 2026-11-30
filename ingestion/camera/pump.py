@@ -21,7 +21,7 @@ import asyncio
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Callable, Optional, Protocol
 
 from google.genai import types
 
@@ -41,11 +41,13 @@ async def pump_video_to_gemini(
     session,
     fps: float = 1.0,
     dump_dir: str | Path | None = None,
+    on_sent: Optional[Callable[[bytes], None]] = None,
 ) -> None:
     """
     按 fps 把最新一帧 JPEG 推给 Gemini，直到任务被取消；没有新帧就不发。
 
     dump_dir: 调试用。非空时把每一帧实际发出的 JPEG 另存到 <dump_dir>/<启动时间>/ 下。
+    on_sent : 每发出一帧后调用（参数 = 刚发出的 JPEG），voice_chat 用它记住\"模型最后看到的那一帧\"（point_at 标点调试用）。
     """
     last = None
     sent = 0
@@ -62,6 +64,8 @@ async def pump_video_to_gemini(
         last = frame
         await session.send_realtime_input(video=types.Blob(data=frame, mime_type="image/jpeg"))
         sent += 1
+        if on_sent:
+            on_sent(frame)
         if out_dir:
             # 保存的就是刚发出去的同一份字节；文件名 = 序号_时分秒.毫秒
             name = f"{sent:05d}_{datetime.now().strftime('%H%M%S.%f')[:-3]}.jpg"

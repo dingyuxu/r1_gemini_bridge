@@ -25,7 +25,7 @@ import json
 import logging
 import urllib.error
 import urllib.request
-from typing import Optional
+from typing import Callable, Optional
 
 from google.genai import types
 
@@ -92,29 +92,68 @@ def _result_for_llm(summary: dict) -> dict:
     return out
 
 
-async def _call_one(fc: types.FunctionCall) -> types.FunctionResponse:
+def _overlay_caption(args: dict, code: Optional[int], body: dict) -> str:
+    """标点图左下角的一行字（只能英文：OpenCV 画不了中文）。"""
+    def num(k):
+        try:
+            return f"{float(args.get(k)):g}"
+        except (TypeError, ValueError):
+            return "?"
+    head = f"point_at x={num('x')} y={num('y')} d={num('distance_m')}m"
+    if code != 200:
+        return f"{head} -> rejected" + (f" (HTTP {code})" if code else " (robot_view unreachable)")
+    eff = body.get("effective") or {}
+    return f"{head} -> az={eff.get('azimuth_deg')} el={eff.get('elevation_deg')} plan #{body.get('id')} {body.get('status')}"
+
+
+async def _save_point_overlay(frame: Optional[bytes], args: dict, code: Optional[int], body: dict) -> None:
+    """point_at 调试：把模型给的 (x, y) 标在它最后看到的那一帧上存盘。没有帧 / 没开 POINT_DUMP_DIR / 参数不是数字时跳过。"""
+    if not frame or not config.POINT_DUMP_DIR:
+        return
+    try:
+        x, y = float(args["x"]), float(args["y"])
+    except (KeyError, TypeError, ValueError):
+        return
+    from .point_overlay import save_point_overlay      # 用到时才导入 cv2
+    path = await asyncio.to_thread(save_point_overlay, frame, x, y, config.POINT_DUMP_DIR,
+                                   _overlay_caption(args, code, body))
+    if path:
+        print(f"   🎯 标点图：{path}", flush=True)
+
+
+async def _call_one(fc: types.FunctionCall, latest_frame: Optional[Callable[[], Optional[bytes]]] = None
+                    ) -> types.FunctionResponse:
     args = dict(fc.args or {})
     if fc.name not in _ALLOWED:                     # 不在声明里的名字一律不转发（调试动作只能在审核页面用）
         print(f"\n🦾 调用 {fc.name} {args} → 拒绝：不是给 LLM 的动作", flush=True)
         return types.FunctionResponse(id=fc.id, name=fc.name,
                                       response={"error": f"{fc.name} is not an available tool"})
+    # point_at：先记下模型此刻最后看到的那一帧（它给的 x, y 就是相对这一帧说的），HTTP 之后再标点存盘
+    frame = latest_frame() if (fc.name == "point_at" and latest_frame) else None
     try:
         code, body = await asyncio.to_thread(_http, "POST", f"/api/tools/{fc.name}", args)
     except OSError as e:
         print(f"\n🦾 调用 {fc.name} {args} → 连不上 robot_view：{e}", flush=True)
+        await _save_point_overlay(frame, args, None, {})
         return types.FunctionResponse(id=fc.id, name=fc.name,
                                       response={"error": f"motion control (robot_view) is not reachable: {e}"})
     if code == 200:
         print(f"\n🦾 调用 {fc.name} {args} → 计划 #{body.get('id')} {STATUS_TEXT.get(body.get('status'), body.get('status'))}"
               + (f"（{len(body['warnings'])} 条警告）" if body.get("warnings") else ""), flush=True)
+        await _save_point_overlay(frame, args, code, body)
         return types.FunctionResponse(id=fc.id, name=fc.name, response=_result_for_llm(body))
     detail = body.get("detail", body)
     print(f"\n🦾 调用 {fc.name} {args} → 被拒绝（HTTP {code}）：{detail}", flush=True)
+    await _save_point_overlay(frame, args, code, body)
     return types.FunctionResponse(id=fc.id, name=fc.name, response={"error": str(detail)})
 
 
-async def handle_tool_call(session, tool_call: types.LiveServerToolCall) -> None:
-    """处理一条 tool_call（可能含多个函数调用），按顺序调 robot_view，然后一次性把结果回给 Gemini。"""
-    responses = [await _call_one(fc) for fc in (tool_call.function_calls or [])]
+async def handle_tool_call(session, tool_call: types.LiveServerToolCall,
+                           latest_frame: Optional[Callable[[], Optional[bytes]]] = None) -> None:
+    """
+    处理一条 tool_call（可能含多个函数调用），按顺序调 robot_view，然后一次性把结果回给 Gemini。
+    latest_frame: 返回模型最后看到的那一帧 JPEG（voice_chat 传入）；point_at 用它存标点调试图，不传就不存。
+    """
+    responses = [await _call_one(fc, latest_frame) for fc in (tool_call.function_calls or [])]
     if responses:
         await session.send_tool_response(function_responses=responses)

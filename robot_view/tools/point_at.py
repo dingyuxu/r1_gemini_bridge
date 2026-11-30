@@ -5,8 +5,8 @@ point_at（右手指向画面里的物体）：模型给出物体在相机画面
     x             0–1000                拒绝；物体中心在最新一帧画面里的横向位置，0 = 最左，1000 = 最右
     y             0–1000                拒绝；纵向位置，0 = 最上，1000 = 最下
     distance_m    0.2–20 m              截到范围内 + warning；物体离相机多远（模型估计的）
-    move_s        0.5–10 s，默认 5       拒绝；同 point_right
     hold_s        0–10 s，默认 2         拒绝；同 point_right
+    抬手时间固定 config.POINT_AT_MOVE_S（5 s），不作为参数：不让模型把手臂挥得太快（大动作还会按手臂限速自动延长）
 
 怎么算：
     ① motion/camera.py：画面上的点 + 距离 + 此刻实测的头部关节角 → 物体在上身坐标系里的位置 → 从右肩指过去的方位角 / 仰角
@@ -73,7 +73,7 @@ def _build(p: dict, ctx: BuildContext) -> list[Segment]:
     if not cam.verified:
         ctx.warnings.append(f"相机参数还没标定（{cam.name}：{cam.lens}，水平视场角 {cam.hfov_deg:g}°，都是估计值），"
                             "指的方向可能偏，越靠画面边缘偏得越多")
-    return solve_direction(az, el, p["move_s"], p["hold_s"], ctx,
+    return solve_direction(az, el, config.POINT_AT_MOVE_S, p["hold_s"], ctx,
                            label=f"右手指向{where}的物体：方位角 {az:+g}°、仰角 {el:+g}°")
 
 
@@ -88,7 +88,7 @@ def _summarize(p: dict, plan: dict, ctx: BuildContext) -> dict:
 POINT_AT = Tool(
     name="point_at",
     description=("Point with the robot's right arm at an object you can see in the camera image, hold, then lower the arm. "
-                 "Use this (not point_right) whenever the user asks you to point at a thing you can see. "
+                 "Use this whenever the user asks you to point at a thing you can see. "
                  "Give the position of the object's center in the most recent camera frame and your best estimate "
                  "of how far the object is from the camera. "
                  "The right arm reaches from directly right to slightly left of straight ahead, so objects in the far "
@@ -105,9 +105,6 @@ POINT_AT = Tool(
               "It matters most for objects closer than 2 m.", config.POINT_AT_DISTANCE_RANGE[0],
               config.POINT_AT_DISTANCE_RANGE[1], unit="m", step=0.1,
               hint="物体离相机多远（估计）；2 m 以内影响大：相机在头上、手臂从肩膀伸出去，越近两边看过去的方向差得越多"),
-        Param("move_s", "Time to raise the arm to the pointing pose.", 0.5, 10.0, unit="s",
-              default=config.POINT_DEFAULT_MOVE_S, out_of_range="reject", step=0.1,
-              hint="抬手用的时间；太快会按手臂限速自动延长"),
         Param("hold_s", "Time to hold the pointing pose before lowering the arm.", 0.0, 10.0, unit="s",
               default=config.POINT_DEFAULT_HOLD_S, out_of_range="reject", step=0.5,
               hint="指着停多久，之后 1 s 内交还运控、手臂放下"),

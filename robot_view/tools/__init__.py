@@ -4,6 +4,7 @@ Tool 层：给 LLM（voice_chat 通过 HTTP 调用）和 /review 页面用的动
     base.py     Tool / Param 定义：参数校验、给 LLM 的函数声明、给页面的表单描述
     look.py     look（转头看）
     point.py    point_right（右手指向某个方向：IK 求解 + 逐个候选做自碰撞检查）
+    point_at.py point_at（右手指向画面里的物体：画面位置 + 距离 → 方向（motion/camera.py）→ 和 point_right 同一套 IK）
     jog.py      jog_joint（调试：单关节小幅转动，核对真机方向；不给 LLM）
     config.py   各 tool 的默认值
 
@@ -29,8 +30,9 @@ from .base import BuildContext, Param, Tool
 from .jog import JOG
 from .look import LOOK
 from .point import POINT_RIGHT
+from .point_at import POINT_AT
 
-TOOLS: dict[str, Tool] = {t.name: t for t in (LOOK, POINT_RIGHT, JOG)}
+TOOLS: dict[str, Tool] = {t.name: t for t in (LOOK, POINT_RIGHT, POINT_AT, JOG)}
 
 __all__ = ["TOOLS", "Param", "Tool", "get_tool", "plan_tool", "tool_declarations", "tool_ui"]
 
@@ -76,7 +78,7 @@ def plan_tool(name: str, params: dict, q_start, names: dict[int, str], checker=N
         "request": dict(params),
         "effective": effective,
         **{k: motion[k] for k in ("segments", "release_s")},
-        "warnings": warnings + motion["warnings"],
+        "warnings": warnings + ctx.warnings + motion["warnings"],
         "collision": collision,
         "frame_hz": motion["frame_hz"],
         "joints": {str(s): names.get(s, str(s)) for s in ARM_SDK_SLOTS},

@@ -22,10 +22,13 @@ point_at（tools/point_at.py）用它把"模型在画面里看到的物体"换�
 
 相机参数见下面的 CAMERAS，按 .env 的 DEVICE 选（和 voice_chat 发给模型的画面是同一台相机）。
 
-⚠ 两台相机的参数都还没有标定（verified 为空），数值是估计的，用 point_at 生成的计划会带一条警告：
-    r1   镜头类型 / 视场角来自宇树官网规格（水平最大 146°），没有用真机画面核对过：videohub 返回的 1280×720 画面
-         是不是整幅鱼眼、有没有被裁剪或校正过都不知道；安装位置是按头部网格估的（脸的前表面在头偏航轴前方 9 cm）。
-         视场角差 10% 时画面边缘的物体会指偏 5° 以上，所以上真机要先标定
+⚠ 两台相机的参数默认都是估计的（verified 为空），用 point_at 生成的计划会带一条警告；量过之后写进 .env 覆盖
+（R1_CAMERA_* / MAC_CAMERA_*，见 _camera_from_env），警告就没了：
+    r1   R1 / EDU 是双目相机。网上查到的规格（搜索摘要，引的是宇树开发者文档，原文没能打开核对）：水平 146°、竖直 124°，
+         RGB 1280×720 @ 30 Hz（也有写全尺寸 1280×1080 的）。146° × 1080/1280 ≈ 123° 和竖直 124° 对得上，
+         所以推测是 1280×1080 的等距鱼眼、videohub 给的 1280×720 是上下裁掉一截（水平还是 146°），这里就按这个假设。
+         没核对过的：是裁剪还是压扁缩放、有没有去畸变、给的是哪只眼；安装位置是按头部网格估的（脸的前表面在头偏航轴前方 9 cm）。
+         视场角差 10% 时画面边缘的物体会指偏 5° 以上，所以上真机要先用 checks/measure_camera_fov.py --r1 量
     mac  Mac 摄像头并不在机器人身上，这里假装它装在机器人头上，只用来在仿真里看"画面位置 → 手臂方向"对不对
 """
 from __future__ import annotations
@@ -33,7 +36,7 @@ from __future__ import annotations
 import math
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 import mujoco
@@ -61,12 +64,63 @@ CAMERAS: dict[str, Camera] = {c.key: c for c in (
 )}
 
 
+def _env_float(name: str) -> Optional[float]:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f".env 里 {name} 应该是数字，收到 {raw!r}") from None
+
+
+def _env_aspect(name: str) -> Optional[float]:
+    """16:9 / 4:3 / 1.7778 → 宽 / 高；没设返回 None。"""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        if ":" in raw:
+            w, h = raw.split(":", 1)
+            return float(w) / float(h)
+        return float(raw)
+    except (ValueError, ZeroDivisionError):
+        raise ValueError(f".env 里 {name} 应该写成 16:9 或 1.778 这样，收到 {raw!r}") from None
+
+
+ENV_PREFIX = {"r1": "R1_CAMERA", "mac": "MAC_CAMERA"}
+
+
+def _camera_from_env(key: str) -> Camera:
+    """
+    相机参数可以在 .env 里覆盖（用 checks/measure_camera_fov.py 量出来），前缀 R1_CAMERA / MAC_CAMERA：
+        <前缀>_HFOV        水平视场角（度）。设了就当作实测值（verified），point_at 不再带"没标定"的警告
+        <前缀>_LENS        镜头模型：fisheye（等距鱼眼）/ pinhole（普通镜头、或去过畸变的画面）
+        <前缀>_ASPECT      画面宽:高，如 16:9、4:3
+        <前缀>_PITCH_DOWN  光轴向下倾多少度（默认 0）；朝上填负数（笔记本屏幕后仰 15° 填 -15）
+    每次调用都重新读环境变量：robot_view 是先 import、后 load_dotenv 的，不能在 import 时读。
+    """
+    base, pre = CAMERAS[key], ENV_PREFIX[key]
+    hfov, aspect, pitch = _env_float(f"{pre}_HFOV"), _env_aspect(f"{pre}_ASPECT"), _env_float(f"{pre}_PITCH_DOWN")
+    lens = os.getenv(f"{pre}_LENS", "").strip().lower() or base.lens
+    if lens not in ("pinhole", "fisheye"):
+        raise ValueError(f".env 里 {pre}_LENS 只能是 fisheye 或 pinhole，收到 {lens!r}")
+    max_fov = 220.0 if lens == "fisheye" else 170.0
+    if hfov is not None and not 10.0 <= hfov <= max_fov:
+        raise ValueError(f".env 里 {pre}_HFOV 应在 10～{max_fov:g}° 之间（{lens}），收到 {hfov:g}")
+    return replace(base, lens=lens,
+                   hfov_deg=base.hfov_deg if hfov is None else hfov,
+                   aspect=base.aspect if aspect is None else aspect,
+                   pitch_down_deg=base.pitch_down_deg if pitch is None else pitch,
+                   verified="" if hfov is None else f"{pre}_HFOV（.env）")
+
+
 def active_camera() -> Camera:
     """现在用哪台相机：读 .env 的 DEVICE（mac / r1），和 voice_chat 选相机用的是同一项。"""
     key = os.getenv("DEVICE", "mac").strip().lower()
     if key not in CAMERAS:
         raise ValueError(f"没有 DEVICE={key!r} 对应的相机参数（可用：{', '.join(CAMERAS)}）")
-    return CAMERAS[key]
+    return _camera_from_env(key)
 
 
 def _focal(cam: Camera) -> float:

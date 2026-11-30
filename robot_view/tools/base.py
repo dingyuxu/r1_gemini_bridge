@@ -32,6 +32,7 @@ class BuildContext:
     q35: Any                              # 此刻实测的 35 个槽位关节角（IK、自碰撞检查要全部关节）
     checker: Any = None                   # motion.collision.SelfCollisionChecker；None = 离线脚本，不做自碰撞检查
     notes: dict = field(default_factory=dict)   # build 可以往这里写额外信息（如 IK 误差），summarize 再取出来
+    warnings: list = field(default_factory=list)   # build 发现的问题（如相机没标定），plan_tool 并进计划的 warnings
 
 
 @dataclass(frozen=True)

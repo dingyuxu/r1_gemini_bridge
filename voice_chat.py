@@ -24,6 +24,7 @@
   3. 你插话时它会停下来听
   4. 多轮之间有记忆
   5. "往左看一下" → 调用 look，robot_view 审核页面出现计划
+  6. "来玩猜东西的游戏" → 问三个是非题，然后调用 point_at 指出它猜的东西（GAME_PROMPT）
 """
 from __future__ import annotations
 
@@ -101,14 +102,43 @@ SYSTEM_PROMPT = (
 # 动作提示：robot_view 连上、挂了动作工具时用 MOTION_PROMPT，否则用 NO_MOTION_PROMPT
 MOTION_PROMPT = (
     " You can move with the motion tools: look turns your head (positive yaw_deg = left, positive pitch_deg = down); "
-    "point_right points your right arm in a direction relative to your body (azimuth_deg 0 = straight ahead, "
-    "negative = to your right, positive = to your left; elevation_deg positive = up). "
-    "Angles are relative to your own body, and the head or arm returns to its resting pose by itself afterwards. "
-    "Call a motion tool only when the user asks you to look, turn, point or show a direction; do not call it unprompted. "
+    "point_at points your right arm at an object you can see in the camera image: give the object's center in the "
+    "latest frame (x, y normalized 0-1000, x from left to right, y from top to bottom) and your best estimate of "
+    "its distance from the camera. "
+    "The head or arm returns to its resting pose by itself afterwards. "
+    "Call a motion tool only when the user asks you to look, turn, or point at something; do not call it unprompted. "
     "Base what you say on the tool result: if its status is pending, the motion is waiting for a human to "
     "confirm it on the review page and you have not moved yet; if it returns an error, say briefly why you cannot."
 )
 NO_MOTION_PROMPT = " You cannot move right now; if asked to move, say that motion control is not connected."
+# 小游戏"猜猜我选了哪个"：R1 问三个是非题，然后用 point_at 指出它猜的东西。只在挂了动作工具时加（要用 point_at）。
+# 玩的时候建议在审核页面关掉"下发前人工审核"，否则猜完要等人点确认才会指；物体摆在正前方偏右、1～3 m（右手够得着）
+GAME_PROMPT = (
+    " Game \"Guess my object\": when the user says they want to play a guessing game, ask them to silently pick "
+    "one object they can see in front of you and to say \"ready\". "
+    "Then ask exactly three yes/no questions, one at a time, waiting for each answer "
+    "(for example about its color, size, or what it is used for). Keep each question short. "
+    "Only consider objects you can see in the latest camera frame that are in front of you or to your right, "
+    "not on your far left, because your right arm cannot point there. "
+    "After the third answer, say your guess out loud and call point_at on that object. "
+    "Do not call point_at before the third answer. "
+    "If point_at returns an error, just say your guess and briefly why you cannot point at it. "
+    "After pointing, ask whether you guessed right."
+)
+# 小游戏\"猜猜我选了哪个\"：R1 问三个是非题，然后用 point_at 指出它猜的东西。只在挂了动作工具时加（要用 point_at）。
+# 玩的时候建议在审核页面关掉\"下发前人工审核\"，否则猜完要等人点确认才会指；物体摆在正前方偏右、1～3 m（右手够得着）
+GAME_PROMPT = (
+    " Game \"Guess my object\": when the user says they want to play a guessing game, ask them to silently pick "
+    "one object they can see in front of you and to say \"ready\". "
+    "Then ask exactly three yes/no questions, one at a time, waiting for each answer "
+    "(for example about its color, size, or what it is used for). Keep each question short. "
+    "Only consider objects you can see in the latest camera frame that are in front of you or to your right, "
+    "not on your far left, because your right arm cannot point there. "
+    "After the third answer, say your guess out loud and call point_at on that object. "
+    "Do not call point_at before the third answer. "
+    "If point_at returns an error, just say your guess and briefly why you cannot point at it. "
+    "After pointing, ask whether you guessed right."
+)
 VISION_PROMPT = (
     " You continuously receive frames from the robot's front camera. "
     "When the user asks what you see, who is there, or about objects/text in front of you, "
@@ -125,6 +155,7 @@ class VoiceChat:
         self.pcm_mic: PcmSource | None = None     # MacMicSource 或 R1MicSource（音频流路径）
         self.r1_asr: R1AsrSource | None = None    # 固件 ASR 文字路径
         self.tts: LiveTts | None = None           # LIVE_MODEL=er2：把 ER2 的文字回答念出来
+        self.last_frame: bytes | None = None      # 最后一帧发给模型的 JPEG（point_at 的标点调试图画在它上面）
 
     # ---------- 麦克风（半双工门控，注入给各输入源的 pump）----------
     def _is_speaking(self) -> bool:
@@ -160,7 +191,10 @@ class VoiceChat:
     def _make_camera(self) -> CameraSource:
         if DEVICE == "r1":
             return R1CameraSource(ROBOT_IFACE)   # 截图频率见 ingestion/camera/r1/config.py
-        return MacCameraSource()
+        return MacCameraSource()                 # 用哪个摄像头：.env 的 MAC_CAMERA_INDEX
+
+    def _on_frame_sent(self, frame: bytes) -> None:
+        self.last_frame = frame
 
     # ---------- 接收回调（注入给 model_output.receive_from_gemini）----------
     def _on_interrupted(self):
@@ -189,7 +223,7 @@ class VoiceChat:
         loc = await asyncio.to_thread(get_location)
         # 动作工具：从 robot_view 读函数声明；没开 robot_view 时为空，只聊天
         robot_tools = await asyncio.to_thread(load_robot_tools)
-        prompt = (SYSTEM_PROMPT + (MOTION_PROMPT if robot_tools else NO_MOTION_PROMPT)
+        prompt = (SYSTEM_PROMPT + (MOTION_PROMPT + GAME_PROMPT if robot_tools else NO_MOTION_PROMPT)
                   + (" " + loc.prompt_text() if loc else "") + VISION_PROMPT)
         tools: list = [{"google_search": {}}]   # grounding：天气、新闻等实时信息走 Google 搜索
         if robot_tools:
@@ -214,6 +248,13 @@ class VoiceChat:
                     silence_duration_ms=800,  # 静音 800ms 才算说完，避免中间停顿被截断
                 )
             ),
+            # 上下文压缩（滑动窗口）：不开的话，带视频的会话约 2 分钟就把上下文塞满，服务端直接断开
+            # （APIError 1006 abnormal closure）；开了以后最早的内容被挤掉，会话能一直用下去。
+            # 单条连接仍有约 10 分钟上限（服务端先发 GoAway），要更久得做会话恢复 + 重连。
+            # ER2 代理还没验证过支不支持这一项，先只给 Gemini Live 开
+            context_window_compression=None if er2 else types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow(),
+            ),
         )
         model = ER2_MODEL if er2 else model_name()
         mic_desc = f"r1/{R1_MIC}" if DEVICE == "r1" else "mac"
@@ -228,7 +269,8 @@ class VoiceChat:
                 asyncio.create_task(receive_from_gemini(
                     session, self.spk_q,
                     on_interrupted=self._on_interrupted,
-                    on_tool_call=(lambda tc: handle_tool_call(session, tc)) if robot_tools else None,
+                    on_tool_call=(lambda tc: handle_tool_call(session, tc, latest_frame=lambda: self.last_frame))
+                    if robot_tools else None,
                     speak=self.tts.speak if self.tts else None,
                     on_user_speech=self._on_user_speech if self.tts else None,
                 )),
@@ -240,7 +282,8 @@ class VoiceChat:
             if cam:
                 cam.start()
                 tasks.append(asyncio.create_task(
-                    pump_video_to_gemini(cam, session, fps=VIDEO_FPS, dump_dir=VIDEO_DUMP_DIR or None)
+                    pump_video_to_gemini(cam, session, fps=VIDEO_FPS, dump_dir=VIDEO_DUMP_DIR or None,
+                                         on_sent=self._on_frame_sent)
                 ))
             if DEVICE == "r1" and R1_MIC == "dds":
                 # 文字路径：固件 ASR → 整句发给 Gemini

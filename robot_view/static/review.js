@@ -80,6 +80,13 @@ function renderRanges() {
   }
 }
 
+function renderToolSelect(keep) {
+  $('#tool').innerHTML = S.tools.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}${t.debug ? '（调试，不给 LLM）' : ''}</option>`).join('');
+  if (keep && S.tools.some((t) => t.name === keep)) $('#tool').value = keep;
+  $('#tool').onchange = renderToolForm;
+  renderToolForm();
+}
+
 async function loadTools() {
   try {
     S.tools = (await api('/api/tools')).ui;
@@ -87,9 +94,23 @@ async function loadTools() {
     $('#tool-form').innerHTML = `<div class="err">读取动作列表失败：${esc(e.message)}</div>`;
     return;
   }
-  $('#tool').innerHTML = S.tools.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}${t.debug ? '（调试，不给 LLM）' : ''}</option>`).join('');
-  $('#tool').onchange = renderToolForm;
-  renderToolForm();
+  renderToolSelect();
+}
+
+// 页面只在打开时读一次动作列表；robot_view 改过代码重启后，旧页面的表单可能多 / 少参数。
+// 生成计划前重新读一次，参数表变了就刷新表单、提示再点一次（不直接用旧表单发，免得被后端拒绝或用错默认值）
+async function toolsChanged() {
+  let fresh;
+  try {
+    fresh = (await api('/api/tools')).ui;
+  } catch (e) {
+    return false;                               // 读不到就照常发，后端会给出原因
+  }
+  if (JSON.stringify(fresh) === JSON.stringify(S.tools)) return false;
+  const keep = $('#tool').value;
+  S.tools = fresh;
+  renderToolSelect(keep);
+  return true;
 }
 
 // ---------------------------------------------------------------- 轮询
@@ -355,6 +376,10 @@ function drawClearance() {
 // ---------------------------------------------------------------- 顶部控件
 $('#review').onchange = async (e) => { try { await post('/api/actions/review', { enabled: e.target.checked }); } catch (err) { alert(err.message); } poll(); };
 $('#create').onclick = async () => {
+  if (await toolsChanged()) {
+    msg($('#create-msg'), '动作的参数表更新过（robot_view 重启过），表单已刷新，请检查参数后再点一次');
+    return;
+  }
   const t = tool();
   if (!t) return;
   const body = {};

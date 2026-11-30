@@ -5,7 +5,9 @@
   1c) 调试动作 jog_joint 与自碰撞检查：只动选中的关节、相对实测角度、截到软限位；会碰到身体的计划被拒绝
       （站姿下右肩 roll +10° 手碰大腿）、反方向可以；单段动作不用查中止路径、多段要查，且能查出"只有中途中止才会碰"的情况；
       发给真机的 ActionManager 必须带自碰撞检查
-  1d) point_right：给 LLM 的声明、只动右臂 4 个关节、独立正运动学验证指向误差、超范围截断、指不到时拒绝、方向网格全部可达
+  1d) point_right（不给 LLM，审核页面用）：只动右臂 4 个关节、独立正运动学验证指向误差、超范围截断、指不到时拒绝、方向网格全部可达
+  1e) point_at：已知点投影到画面再交回 point_at 能还原、手指向从右肩看过去的方向；左边 / 太近的物体被拒绝；
+      头转过之后方向跟着变；.env 的 MAC_CAMERA_HFOV / ASPECT / PITCH_DOWN 生效，没设时带\"没标定\"警告
   2) 报文格式：每帧是完整的 unitree_hg LowCmd_（5 个字段、35 个 MotorCmd_ × 7 个字段，照原项目的填法），
      数值是 float32 精确值；用 unitree_sdk2py 的 LowCmd_ 序列化再反序列化（不联网），和存的完全一样；
      符合官方"接管 / 释放"要求：第一帧 q = 实测 + 增益 + 权重 1 在同一条消息里；权重只能逐级下降、release 1 s 线性到 0
@@ -15,7 +17,7 @@
   4b) 经 ActionManager 发给仿真：发送记录里有实测关节角、跟踪误差合理
   4c) point_right 在仿真里执行：停稳后实测姿态的手指向目标方向，身体不晃
   5) 接收端超时：报文中断后，权重自己降到 0
-  6) voice_chat 侧：只转发声明过的动作（调试动作 jog_joint 不在声明里，LLM 编出这个名字也不转发）
+  6) voice_chat 侧：只转发声明过的动作（调试动作 jog_joint 不在声明里，LLM 编出这个名字也不转发）；point_at 存标点调试图
 用法: .venv/bin/python -m checks.check_actions（在仓库根目录）
 全部通过时最后一行是"✅ 全部通过"，退出码 0；否则对应那条打 ❌，退出码 1。
 """
@@ -261,8 +263,10 @@ def hand_dir_err(q35, az, el) -> float:
     return math.degrees(math.acos(max(-1.0, min(1.0, float(ax @ point_dir(az, el))))))
 
 
-pd = decl["point_right"]["parameters"]
-check("point_right 给 LLM：必填方位角 / 仰角，范围 = 配置（−90～+20°，−20～+45°）",
+pd = TOOLS["point_right"].declaration()["parameters"]
+check("point_right 不给 LLM（只在审核页面用），LLM 指东西走 point_at",
+      "point_right" not in decl and "point_at" in decl and not TOOLS["point_right"].expose_to_llm)
+check("point_right 参数：必填方位角 / 仰角，范围 = 配置（−90～+20°，−20～+45°）",
       pd["required"] == ["azimuth_deg", "elevation_deg"]
       and (pd["properties"]["azimuth_deg"]["minimum"], pd["properties"]["azimuth_deg"]["maximum"]) == tool_c.POINT_AZIMUTH_RANGE
       and (pd["properties"]["elevation_deg"]["minimum"], pd["properties"]["elevation_deg"]["maximum"]) == tool_c.POINT_ELEVATION_RANGE)
@@ -298,6 +302,81 @@ for g_el in (-20, 0, 20, 40):
             grid_bad.append(((g_az, g_el), str(e)[:40]))
 check(f"范围内方向网格（{grid_n} 个，每 30° / 20°）全部可达、通过自碰撞检查，独立验证指向误差 < 1°",
       not grid_bad and grid_err < 1.0, f"最大误差 {grid_err:.2f}°" + (f"；不行的：{grid_bad}" if grid_bad else ""))
+
+print("\n[1e] point_at：画面位置 + 距离 → 方向（motion/camera.py）→ 和 point_right 同一套 IK")
+import os  # noqa: E402
+
+from robot_view.motion import camera as cam_mod  # noqa: E402
+
+_env_keep = {k: os.environ.get(k) for k in ("DEVICE", "MAC_CAMERA_HFOV", "MAC_CAMERA_ASPECT", "MAC_CAMERA_PITCH_DOWN",
+                                            "MAC_CAMERA_LENS", "R1_CAMERA_HFOV", "R1_CAMERA_LENS", "R1_CAMERA_ASPECT",
+                                            "R1_CAMERA_PITCH_DOWN")}
+for k in _env_keep:
+    os.environ.pop(k, None)
+os.environ["DEVICE"] = "mac"
+try:
+    pa_d = decl["point_at"]["parameters"]
+    check("point_at 给 LLM：必填 x / y / distance_m，x、y 范围 0–1000",
+          pa_d["required"] == ["x", "y", "distance_m"]
+          and (pa_d["properties"]["x"]["minimum"], pa_d["properties"]["x"]["maximum"]) == (0.0, 1000.0))
+    geo = cam_mod.CameraGeometry(r1)
+    mac_cam = cam_mod.active_camera()
+    # 往返：上身坐标系里取一个已知点 → 投影到画面 → point_at → 应该回到同一个点、方向 = 从右肩看过去
+    P = np.array([2.0, -0.6, 0.35])
+    px, py, pdist = geo.project(mac_cam, q0, P)
+    pa = plan_tool("point_at", {"x": px, "y": py, "distance_m": pdist}, q0, names, checker)
+    loc = geo.locate(mac_cam, q0, px, py, pdist)
+    xyz_err = float(np.linalg.norm(np.array(pa["effective"]["target_xyz_m"]) - P))
+    q_pa = q0.copy()
+    for s_ in ARM_SDK_SLOTS:
+        q_pa[s_] = pa["target_q"][str(s_)]
+    pa_err = hand_dir_err(q_pa, pa["effective"]["azimuth_deg"], pa["effective"]["elevation_deg"])
+    check("往返：已知点投影到画面再交给 point_at，还原出同一个点（< 1 cm），手的轴线指向从右肩看过去的方向（< 1°）",
+          xyz_err < 0.01 and pa_err < 1.0 and abs(pa["effective"]["azimuth_deg"] - loc.azimuth_deg) < 0.1,
+          f"画面 ({px:.0f}, {py:.0f})、{pdist:.2f} m → 方位 {pa['effective']['azimuth_deg']:+.1f}°、仰角 "
+          f"{pa['effective']['elevation_deg']:+.1f}°，还原误差 {xyz_err * 100:.2f} cm，指向误差 {pa_err:.2f}°")
+    check("没设 MAC_CAMERA_HFOV 时计划带\"相机参数没标定\"的警告", any("没标定" in w for w in pa["warnings"]), pa["warnings"][:1])
+    check(f"抬手时间固定 {tool_c.POINT_AT_MOVE_S:g} s：不给模型 move_s 参数，计划里 move 段 ≥ {tool_c.POINT_AT_MOVE_S:g} s",
+          "move_s" not in pa_d["properties"] and pa["segments"][0]["move_s"] >= tool_c.POINT_AT_MOVE_S,
+          f"move_s = {pa['segments'][0]['move_s']} s")
+    expect_error("模型硬传 move_s 时拒绝（未知参数）", ValueError,
+                 lambda: plan_tool("point_at", {"x": px, "y": py, "distance_m": pdist, "move_s": 1}, q0, names, checker))
+    expect_error("画面最左边（物体在左前方，超出右手范围）被拒绝并说明在哪边", ValueError,
+                 lambda: plan_tool("point_at", {"x": 30, "y": 500, "distance_m": 2.0}, q0, names, checker))
+    expect_error("太近的物体（画面中心、离相机 0.3 m）被拒绝", ValueError,
+                 lambda: plan_tool("point_at", {"x": 520, "y": 560, "distance_m": 0.3}, q0, names, checker))
+    q_head = q0.copy()
+    q_head[HEAD_YAW] = math.radians(20)
+    d_az = geo.locate(mac_cam, q_head, 500, 500, 5.0).azimuth_deg - geo.locate(mac_cam, q0, 500, 500, 5.0).azimuth_deg
+    check("头向左转 20° 后，画面中心对应的方位角也跟着变（用实测头部角度做正运动学）", 17 < d_az < 23, f"变了 {d_az:+.1f}°")
+    az60 = geo.locate(cam_mod.active_camera(), q0, 800, 500, 3.0).azimuth_deg
+    os.environ.update(MAC_CAMERA_HFOV="70", MAC_CAMERA_ASPECT="4:3", MAC_CAMERA_PITCH_DOWN="-10")
+    cam70 = cam_mod.active_camera()
+    az70 = geo.locate(cam70, q0, 800, 500, 3.0).azimuth_deg
+    el_up = geo.locate(cam70, q0, 500, 500, 3.0).elevation_deg - geo.locate(mac_cam, q0, 500, 500, 3.0).elevation_deg
+    pa70 = plan_tool("point_at", {"x": 700, "y": 500, "distance_m": 3.0}, q0, names, checker)
+    check(".env 的 MAC_CAMERA_HFOV / ASPECT / PITCH_DOWN 生效：视场角变大同一位置方位角更偏，相机朝上仰角变大，不再报\"没标定\"",
+          cam70.hfov_deg == 70 and abs(cam70.aspect - 4 / 3) < 1e-9 and az70 < az60 - 3 and el_up > 5
+          and not any("没标定" in w for w in pa70["warnings"]),
+          f"x=800：60° → {az60:+.1f}°，70° → {az70:+.1f}°；下倾 −10° 后画面中心仰角 {el_up:+.1f}°")
+    os.environ["MAC_CAMERA_HFOV"] = "abc"
+    expect_error("MAC_CAMERA_HFOV 写错（不是数字）时报错说明", ValueError, cam_mod.active_camera)
+    os.environ["DEVICE"] = "r1"
+    r1_default = cam_mod.active_camera()
+    os.environ.update(R1_CAMERA_LENS="pinhole", R1_CAMERA_HFOV="120")
+    r1_env = cam_mod.active_camera()
+    check("DEVICE=r1：默认 146° 等距鱼眼、没标定；.env 的 R1_CAMERA_LENS / HFOV 生效并算作已标定",
+          (r1_default.lens, r1_default.hfov_deg, r1_default.verified) == ("fisheye", 146.0, "")
+          and (r1_env.lens, r1_env.hfov_deg) == ("pinhole", 120.0) and r1_env.verified,
+          f"默认 {r1_default.lens} {r1_default.hfov_deg:g}° → .env {r1_env.lens} {r1_env.hfov_deg:g}°")
+    os.environ["R1_CAMERA_LENS"] = "wide"
+    expect_error("R1_CAMERA_LENS 写错（不是 fisheye / pinhole）时报错说明", ValueError, cam_mod.active_camera)
+finally:
+    for k, v in _env_keep.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
 
 # ------------------------------------------------------------------ 2
 # 宇树官方 example/r1/high_level/r1_arm_sdk_dds_example.cpp 的 KP / KD 表（2026-11-18 核对），按槽位写死在这里，
@@ -566,13 +645,39 @@ try:
 finally:
     rvc._http = real_http
 posts = [c_ for c_ in http_calls if c_[0] == "POST"]
-check("启动时只拿到给 LLM 的声明（look、point_right），没有 jog_joint",
-      [d.name for d in decls] == [d["name"] for d in tool_declarations()] and "jog_joint" not in [d.name for d in decls],
+check("启动时只拿到给 LLM 的声明（look、point_at），没有 point_right、jog_joint",
+      [d.name for d in decls] == [d["name"] for d in tool_declarations()]
+      and not {"jog_joint", "point_right"} & {d.name for d in decls},
       ", ".join(d.name for d in decls))
 check("LLM 调 look 照常转发；编出 jog_joint 时不发 HTTP、直接回错误",
       posts == [("POST", "/api/tools/look", {"yaw_deg": 10, "pitch_deg": 0})]
       and sess.sent[0].response.get("status") == "pending" and "not an available tool" in sess.sent[1].response.get("error", ""),
       f"转发 {len(posts)} 次；jog_joint → {sess.sent[1].response}")
+
+import cv2  # noqa: E402
+
+_jpg = cv2.imencode(".jpg", np.full((360, 640, 3), 128, np.uint8))[1].tobytes()
+_dump_keep = rvc.config.POINT_DUMP_DIR
+rvc._http = lambda m, p, b=None: (200, {"id": 7, "status": "pending", "warnings": [],
+                                        "effective": {"azimuth_deg": -30.0, "elevation_deg": 5.0}})
+try:
+    with tempfile.TemporaryDirectory() as _td:
+        rvc.config.POINT_DUMP_DIR = _td
+        sess2 = FakeSession()
+        asyncio.run(rvc.handle_tool_call(sess2, gtypes.LiveServerToolCall(function_calls=[
+            gtypes.FunctionCall(id="c", name="point_at", args={"x": 700, "y": 400, "distance_m": 2})]),
+            latest_frame=lambda: _jpg))
+        saved = sorted(Path(_td).glob("*.jpg"))
+        img_ok = bool(saved) and cv2.imread(str(saved[0])) is not None and cv2.imread(str(saved[0])).shape[:2] == (360, 640)
+        asyncio.run(rvc.handle_tool_call(FakeSession(), gtypes.LiveServerToolCall(function_calls=[
+            gtypes.FunctionCall(id="d", name="look", args={"yaw_deg": 5, "pitch_deg": 0})]), latest_frame=lambda: _jpg))
+        n_after_look = len(list(Path(_td).glob("*.jpg")))
+finally:
+    rvc._http = real_http
+    rvc.config.POINT_DUMP_DIR = _dump_keep
+check("LLM 调 point_at：照常转发并回复；把模型给的 (x, y) 标在它最后看到的那一帧上存盘（look 不存）",
+      sess2.sent and sess2.sent[0].response.get("status") == "pending" and img_ok and len(saved) == 1 and n_after_look == 1,
+      saved[0].name if saved else "没有存下标点图")
 
 print()
 if failed:
