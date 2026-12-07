@@ -15,6 +15,19 @@ uvicorn>=0.27
 # （0.10.2 没有 3.11+ 的安装包）。实测 cyclonedds 11.0.1 订阅真机 rt/lowstate 时：收不到数据，且 R1 运控当场
 # 全身零力矩瘫倒（2026-11-18，checks/probe_dds.py 对照实验：0.10.2 正常 ~1 kHz、不倒；11.0.1 只订阅就倒）。
 cyclonedds==0.10.2
+# ---- 石头剪刀布（rps_game.py，README 第 7 节）才用到 ----
+# BrainCo Revo 2 灵巧手的 Python SDK（model_output/hand）。macOS 上 pip 能装到的最新版是 2.0.5（2.0.6 起没有 macOS 安装包），
+# Linux 上是 2.0.9；接口在 2.0.5 上核对过，用到的那几个 2.0.9 的签名一样。
+# macOS 上它的动态库写死了 Homebrew 的 libusb 路径，没装时 import 就失败：brew install libusb
+# Linux 上官方文档给的系统依赖：sudo apt install libusb-1.0-0 libudev1
+bc-stark-sdk==2.0.*
+# 手势识别用 mediapipe（ingestion/gesture；在 1.2.3 上验证过），它不写在这个文件里，装完本文件后单独装:
+#     .venv/bin/pip install --no-deps mediapipe==1.2.3
+# 原因：它声明依赖 opencv-contrib-python，会和上面的 opencv-python 装进同一个 cv2 目录互相覆盖；我们用不到 contrib。
+# 下面两个是它 import 时真正要的、而别处没装的包：
+flatbuffers~=25.9
+# matplotlib 3.11 起要求 Python ≥ 3.11，但不限版本时 pip 在 3.10 下仍会去编译它的源码包、然后失败（实测）；3.10.x 有现成的安装包
+matplotlib<3.11
 # 机器人 SDK：unitree_sdk2py 在 git 子模块 unitree_sdk2_python/ 里，用 ./setup_sdk.sh 安装（官方原版，不打补丁）
 # 可选：macOS Wi-Fi 定位（location.py），Jetson 上不装
 # pyobjc-framework-CoreLocation

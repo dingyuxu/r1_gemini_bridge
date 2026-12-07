@@ -23,12 +23,25 @@
     #hint { position: absolute; bottom: 8px; left: 10px; font-size: 11px; color: #8b93a7; pointer-events: none; }
     #review-link { position: absolute; top: 10px; right: 10px; padding: 4px 12px; border-radius: 999px; font-size: 12px;
                    background: rgba(23, 26, 33, .85); border: 1px solid #2a2f3a; color: #4f8cff; text-decoration: none; }
+    #cam-box { position: absolute; right: 12px; bottom: 12px; width: 300px; padding: 8px 10px; border-radius: 10px;
+               background: rgba(23, 26, 33, .88); border: 1px solid #2a2f3a; backdrop-filter: blur(6px); }
+    #cam-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; color: #b8c0d4; }
+    #cam-bar label { cursor: pointer; user-select: none; color: #8b93a7; }
+    #cam-img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: #0f141d; }
+    #cam-img.mirror { transform: scaleX(-1); }
   </style>
 </head>
 <body>
   <div id="viewport">
     <div id="info">正在加载模型…</div>
     <a id="review-link" href="/review" target="_blank" hidden>动作审核 ↗</a>
+    <div id="cam-box" hidden>
+      <div id="cam-bar">
+        <span id="cam-status">摄像头</span>
+        <label><input type="checkbox" id="cam-mirror" checked> 镜像</label>
+      </div>
+      <img id="cam-img" class="mirror" alt="摄像头画面">
+    </div>
     <div id="hint">左键拖动旋转 · 滚轮缩放 · 右键拖动平移</div>
   </div>
   <script type="module" src="/static/app.js"></script>

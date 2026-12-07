@@ -7,6 +7,7 @@
 //    浏览器不做运动学，位姿全由 MuJoCo 算好给过来（仿真模式下是物理线程 mj_step 的结果）
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { attachRevo2Hand } from '/static/revo2_hand.js';
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1); // MuJoCo 是 Z 轴朝上（three.js 默认 Y 朝上）
 
@@ -129,17 +130,40 @@ async function buildScene() {
     shown++;
   }
 
+  // 右手腕装上 Revo 2 灵巧手渲染（增量叠加，不影响 R1 原有渲染、仿真或真机动作）
+  const rightWrist = groups.find((grp) => grp.name === 'right_wrist_roll_link');
+  S.hand = rightWrist ? attachRevo2Hand(rightWrist, { initialPositions: info.poses?.hand?.positions || [0, 0, 0, 0, 0, 0] }) : null;
+
   // 先用 /api/scene 里带的那一帧摆好，页面一打开就有东西；之后由 WebSocket 推来的帧不断更新
   S.groups = groups;
   S.info = info;
   S.latest = info.poses;
   S.label = `${info.model} · 画了 ${shown} 个几何体`;
-  window.__robotView = { bodies: info.nbody, meshes: geos.length, shown, mode: info.mode };   // 给自动检查用
+  window.__robotView = { bodies: info.nbody, meshes: geos.length, shown, mode: info.mode, handMounted: !!S.hand };   // 给自动检查用
 }
 
 // ---------------------------------------------------------------- 每帧位姿
-const S = { groups: null, info: null, latest: null, label: '', frames: 0, ws: 'connecting' };
+const S = { groups: null, info: null, latest: null, hand: null, camOn: false, label: '', frames: 0, ws: 'connecting' };
 const MODE_TEXT = { sim: '本地仿真', twin: '数字孪生（真机实测）' };
+const HAND_LABEL = { rock: '✊ 石头', scissors: '✌️ 剪刀', paper: '✋ 布', ready: '预备' };
+
+$('#cam-mirror').onchange = (e) => $('#cam-img').classList.toggle('mirror', e.target.checked);
+
+function syncCameraBox(hand) {
+  const want = !!(hand && hand.camera);
+  if (want !== S.camOn) {
+    S.camOn = want;
+    $('#cam-box').hidden = !want;
+    $('#cam-img').src = want ? `/api/hand/camera.mjpeg?t=${Date.now()}` : '';
+  }
+  if (want) {
+    const g = HAND_LABEL[hand.gesture] || hand.gesture || '—';
+    const txt = hand.human
+      ? `你出 ${HAND_LABEL[hand.human] || hand.human} → 我出 ${g}${hand.latency_ms != null ? ` (${hand.latency_ms} ms)` : ''}`
+      : `摄像头 · 当前：${g}`;
+    $('#cam-status').textContent = txt;
+  }
+}
 
 // 把每个 body 的 Group 放到 MuJoCo 算好的世界位姿上。浏览器不做运动学
 function applyPoses(p) {
@@ -148,6 +172,7 @@ function applyPoses(p) {
     grp.position.set(xpos[3 * b], xpos[3 * b + 1], xpos[3 * b + 2]);
     grp.quaternion.set(xquat[4 * b + 1], xquat[4 * b + 2], xquat[4 * b + 3], xquat[4 * b]); // (w,x,y,z) → (x,y,z,w)
   });
+  if (S.hand && p.hand?.positions) S.hand.setTarget(p.hand.positions, p.hand.speed || 1000);
 }
 
 function connect() {
@@ -169,15 +194,25 @@ function updateLabel() {
       : `⚠ 没收到新的 rt/lowstate（${p.lowstate_age == null ? '从没收到' : p.lowstate_age.toFixed(1) + ' s'}），画面不是真机当前姿态`);
     if (p.arm_w > 0) parts.push(`已发到真机的 arm_sdk 权重 ${p.arm_w.toFixed(2)}`);
   }
+  if (p.hand) {
+    const g = HAND_LABEL[p.hand.gesture] || p.hand.gesture || '自定义';
+    const src = p.hand.connected ? 'Revo 2 真手' : 'Revo 2 仿真';
+    parts.push(`${src}：${g}`);
+    syncCameraBox(p.hand);
+  }
   if (S.ws !== 'ok') parts.push('⚠ 与服务断开，重连中…');
   $('#info').textContent = parts.join(' · ');
   window.__robotView.frames = S.frames;
   window.__robotView.t = p.t;
 }
 
-function animate() {
+let prevT = performance.now();
+function animate(now = performance.now()) {
   requestAnimationFrame(animate);
+  const dt = Math.min(0.05, Math.max(0, (now - prevT) / 1000));
+  prevT = now;
   if (S.latest) applyPoses(S.latest);
+  if (S.hand) S.hand.step(dt);
   controls.update();
   renderer.render(scene3, camera);
 }

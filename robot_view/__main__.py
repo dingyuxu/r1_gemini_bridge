@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 import os
 from pathlib import Path
@@ -34,22 +35,26 @@ from pathlib import Path
 import uvicorn
 from dotenv import load_dotenv
 
-from . import config
-from .execution.manager import ActionManager
-from .execution.review_api import build_review_router
-from .motion.collision import SelfCollisionChecker
-from .motion.joints import ARM_SDK_SLOTS
-from .model import load_r1
-from .scene_export import export_scene
-from .server import create_app
+# 和 voice_chat.py 读同一份 .env；按仓库根目录定位，从哪个目录启动都能找到。
+# 已经在命令行里设置的环境变量优先（如 DEVICE=mac .venv/bin/python -m robot_view）。
+# 必须在下面这些 import 之前：model_output/hand/config.py 在 import 时就读 REVO2_HOST / REVO2_DDS / REVO2_PORT，
+# 晚了的话 .env 里的这几项对 robot_view 不生效（它会按"没配置"去找本机串口，真手就不会动）
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+from . import config  # noqa: E402
+from .execution.manager import ActionManager  # noqa: E402
+from .execution.review_api import build_review_router  # noqa: E402
+from .hand import HandController, build_hand_router  # noqa: E402
+from .motion.collision import SelfCollisionChecker  # noqa: E402
+from .motion.joints import ARM_SDK_SLOTS  # noqa: E402
+from .model import load_r1  # noqa: E402
+from .scene_export import export_scene  # noqa: E402
+from .server import create_app  # noqa: E402
 
 log = logging.getLogger("robot_view")
 
 
 def main() -> None:
-    # 和 voice_chat.py 读同一份 .env；按仓库根目录定位，从哪个目录启动都能找到。
-    # 已经在命令行里设置的环境变量优先（如 DEVICE=mac .venv/bin/python -m robot_view）
-    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     device = os.getenv("DEVICE", "mac").lower()
     if device not in ("mac", "r1"):
@@ -97,8 +102,21 @@ def main() -> None:
     log.info("动作审核页面 http://%s:%d/review（发送目标：%s；下发前人工审核：%s；计划文件存于 %s）",
              host, port, target, "开" if actions.review else "关", actions.plan_dir)
 
-    app = create_app(m, export_scene(m), get_frame, mode)
+    hand = HandController(real_hand=(device == "r1"))
+    base_get_frame = get_frame
+    get_frame = lambda: {**base_get_frame(), "hand": hand.state()}  # noqa: E731
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        await hand.start()
+        try:
+            yield
+        finally:
+            await hand.stop()
+
+    app = create_app(m, export_scene(m), get_frame, mode, lifespan=lifespan)
     app.include_router(build_review_router(actions))
+    app.include_router(build_hand_router(hand))
     log.info("🌐 浏览器打开 http://%s:%d/（Ctrl-C 退出）", host, port)
     try:
         uvicorn.run(app, host=host, port=port, log_level="warning")

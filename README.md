@@ -136,11 +136,97 @@ export ER2_PROXY_TOKEN="$(gcloud secrets versions access latest --secret=er2-liv
 >
 > `LIVE_MODEL=er2` 的 voice_chat：用合成语音代替麦克风、真的 Mac 摄像头跑通过（英文问答、看着画面回答、用真实的动作声明发起 look / point_right 并根据结果回话）。语音播报：加"热身"和"截短重念"之前的版本端到端跑通过（半双工问答、全双工插话、空闲后换会话，播出的音频听写后和 ER2 的原文一致，只有新会话的第一句念了两遍）；加上这两条之后只用假的 Gemini Live 验证过处理逻辑（`checks/check_tts.py`），还没有对真实服务跑过。还没有测：真人对着麦克风说话、真的扬声器出声、`DEVICE=r1`、连着 robot_view 把动作做出来。
 
+## 7. 石头剪刀布（Revo 2 灵巧手）
+
+人在相机前出拳，R1 手上的 BrainCo Revo 2 灵巧手出能赢的那个。为了反应快，识别在本机做（MediaPipe 找出手的 21 个关键点，再数哪几根手指伸直），不经过 Gemini；和 `voice_chat.py` 是两个独立的程序，但同样复用 `robot_view`（8010 端口）。`robot_view` 原有的 R1 仿真 / 数字孪生 / 动作审核（`/review`）逻辑完全不变，只是在 R1 右手腕多挂了一只 Revo 2 灵巧手模型，并新增 `/api/hand` 接口做仿真渲染或真手下发。
+
+```bash
+.venv/bin/pip install -r requirements.txt           # 新增了灵巧手 SDK（bc-stark-sdk）和 mediapipe 要用的两个包
+.venv/bin/pip install --no-deps mediapipe==1.2.3    # 手势识别。必须加 --no-deps，原因写在 requirements.txt 里
+brew install libusb                                 # 只有 macOS 要：灵巧手 SDK 的动态库依赖它，没装时一连灵巧手就报 Library not loaded
+```
+
+手部关键点模型（约 8 MB）第一次运行时自动下载到 `assets/mediapipe/`（不进仓库）。然后按顺序：
+
+1. **本地测试，不用灵巧手、不用机器人**：
+   - **配合原来的 8010 网页（3D 视图 + `/review` 动作审核）**：
+     ```bash
+     DEVICE=mac .venv/bin/python -m robot_view   # 终端 1：打开 http://127.0.0.1:8010/（和 /review）
+     DEVICE=mac .venv/bin/python rps_game.py     # 终端 2：对着 Mac 摄像头出拳，8010 里 R1 右手上的灵巧手实时回应
+     ```
+   - **纯终端**（不开 `robot_view`）：`DEVICE=mac .venv/bin/python rps_game.py --no-hand`，对着 Mac 摄像头出拳，终端打印 `你出 ✋ 布 → 我出 ✌️ 剪刀（40 ms）`；另外每秒有一行 `👀 ✊ 石头 28 帧，没有手 2 帧`，是这一秒里每一帧认成了什么，用来看为什么出 / 没出（画面里一直没有手时只报一次）。相机跟 `DEVICE` 走（`mac` = Mac 摄像头，`r1` = R1 前置相机）；命令前面的 `DEVICE=mac` 是临时覆盖 `.env` 里的值，`.env` 里本来就是 `mac` 时不用写
+2. **灵巧手怎么连**（`.env` 里三选一，说明在 `model_output/hand/config.py`）：
+
+   | 灵巧手接在哪 | `.env` | 机器人那边要有什么 |
+   |---|---|---|
+   | 机器人的机载电脑，上面跑着宇树官方的 [brainco_hand_service](https://github.com/unitreerobotics/brainco_hand_service)（串口 → DDS，话题 `rt/brainco/<手>/cmd`、`state`） | `REVO2_DDS=right`（或 `left`，装的是哪只手） | 官方服务在跑。指令经 `ROBOT_IFACE` 那根网线用 DDS 发，机器人上不用再装别的 |
+   | 机器人的机载电脑，上面没有官方服务 | `REVO2_HOST=<机载电脑 IP>:8015` | 把单文件 `model_output/hand/bridge.py` 拷过去跑（用法和要求写在文件开头：Python ≥ 3.9、能装 `bc-stark-sdk`）。也可以装上官方服务，改用上一行。两个不能同时跑（抢同一个串口） |
+   | 跑程序的这台电脑（USB 转接器直接插上） | 两个都不设；`REVO2_PORT` 可以指定串口 | — |
+
+   不确定是哪种，先跑只读的检查（**手不会动**）：`.venv/bin/python -m checks.check_revo2_hand --info`。`DEVICE=r1` 时它先在机器人网络上找官方服务的话题，告诉你 `.env` 该加哪一行；然后按 `.env` 的连法连上，打印设备信息和 6 个手指的当前位置
+
+   **左右手都装了**：程序一次只管一只手——`.env` 里填的那只出拳，另一只没有程序给它发指令，不会动（上电校准完是张开的）。网页里的灵巧手只画在右手腕上，所以出拳的手默认填右手（`REVO2_DDS=right`）。要对另一只手做检查 / 摆姿势，在命令前面临时换一下（命令行上的值比 `.env` 优先），比如 `REVO2_DDS=left .venv/bin/python -m checks.check_revo2_hand`
+3. **第一次上真手，先慢速检查**：确认灵巧手通电、手背绿灯常亮（上电自动校准做完），手指周围别放东西，跑 `.venv/bin/python -m checks.check_revo2_hand`：**慢速**（每个关节不超过 0.5 rad/s）依次摆 预备 / 石头 / 布 / 剪刀，读手指位置确认每个都能到位，有一个没到位就停下，最后慢速张开。摆得不像、手指互相挡就改 `model_output/hand/config.py` 的 `POSES`。慢速没问题之后再跑一次加 `--fast`：用出拳的速度（全速）再摆一遍，量每个手势多久到位
+4. **连真机玩**：`.env` 里 `DEVICE=r1`，先起 `.venv/bin/python -m robot_view`（数字孪生 + 连上灵巧手；启动日志里要有 `🖐 Revo 2 灵巧手已连接`，原有的 `/review` 和 `rt/arm_sdk` 照旧），再起 `.venv/bin/python rps_game.py`（R1 前置相机 → 识别 → 本机 8010 的 `/api/hand` → 真手，8010 网页同步显示）。`robot_view` 没连上灵巧手时 `rps_game.py` 会打一条警告：只有网页里的手会动。`robot_view` 没开时 `rps_game.py` 自己连灵巧手。Ctrl-C 退出
+
+它怎么出拳（`rps_game.py` 的 `RpsGame`，数字都在文件开头，可以改）：
+
+- 灵巧手平时摆着预备姿势：四指半握（`READY`）。人晃着拳头数"石头、剪刀、布"的时候它不动
+- 人出**剪刀 / 布**：连续 2 帧（`CONFIRM_FRAMES`）认成同一个就出
+- 人出**石头**：拳头要停住 0.35 s（`ROCK_STILL_S`）才算，不然数拍子的拳头也会被当成石头——所以石头这一拳它一定慢 0.35 s
+- 出完一直摆着；人收手 1.5 s（`HOLD_S`）后回到预备姿势，等下一轮。人中途换手势，它跟着换
+- 同一拳最多连续摆 10 s（`MAX_SHOW_S`）就先收回预备姿势，人收手或换了手势之后再出
+- 它永远出赢的那个
+
+灵巧手怎么动（照实体机器人的安全规则来，数字在 `model_output/hand/config.py`）：
+
+- **只有出拳是全速**（`SPEED` = 1000，四指约 2.3 rad/s）——这个游戏要的就是反应快。其它动作都用 `SAFE_SPEED`（190，每个关节不超过 0.5 rad/s）：第一次上真手的检查、启动时摆预备姿势、收回预备姿势、退出时张开
+- **退出前先停放**：Ctrl-C、被 kill（SIGTERM）、出错，都是先慢速张开、读手指位置等到位（最多 6 s），再断开
+- **不长时间顶着限位**：预备姿势四指停在行程中间；石头 / 布 / 剪刀都有手指顶在行程尽头，所以有上面那条 10 s。`READY` 改成 `ROCK`（平时握拳）的话手指会一直顶在握紧的尽头，电机会热，不建议
+- **同一只手同一时间只让一个程序控制**：`robot_view`（`DEVICE=r1`）、`check_revo2_hand`、没开 `robot_view` 时的 `rps_game.py`，一次只开一个
+- **程序没了以后手怎么办**：正常退出、Ctrl-C、kill 都会先张开。程序被强杀 / 网线被拔时：`bridge.py` 发现客户端断开会自己让手慢速张开；宇树官方的 DDS 服务没有这种保护，手会停在最后一条指令的姿势上（可能是攥着的），要手动处理
+
+手动摆姿势（比如关机前要让手攥着）：`.venv/bin/python hand_pose.py rock`。慢速摆过去、读手指位置等到位、断开，**手留在那个姿势上**（上面那几个程序退出时都会把手张开，这个不会）。左右手都装了就一只一只来：`REVO2_DDS=left .venv/bin/python hand_pose.py rock && REVO2_DDS=right .venv/bin/python hand_pose.py rock`。
+
+- 先把 `rps_game.py` 和 `robot_view` 停掉再用（它们退出时会把手张开；`robot_view` 正连着灵巧手时这个脚本会拒绝执行）
+- 通着电不要攥太久（四指顶在行程尽头，电机会热）：摆好就关机；不关机就 `hand_pose.py paper` 张开
+- 不加参数只打印当前手指位置，手不动；也可以直接给 6 个位置（`hand_pose.py 400,0,900,900,900,900`），试手势用
+- 断电以后手指能不能保持攥着，没有在真手上看过（文档只提到拇指根部没有机械自锁、要靠电流保持）。按文档，下次上电灵巧手会自己校准一遍，校准时手指全部张开
+
+时间花在哪（从人的手势摆好算起，终端每一拳后面括号里的毫秒数是"认出 → 指令发出"这一段）：
+
+| 环节 | 耗时 | 依据 |
+|---|---|---|
+| 相机出下一帧 | Mac 摄像头一般 30 fps（33 ms 一帧）；R1 约 25 fps（`GetImageSample` 一次约 40 ms） | 实际帧率看启动几秒后打印的 `📷 相机 … fps，识别一帧 … ms`。相机从曝光到出帧本身的延迟没有量过 |
+| 识别 | 一帧 3～8 ms | 本机（Apple 芯片的 Mac）实测：手不动、跟住之后约 3 ms；画面里没有手、全图找手时 5～6 ms；用照片合成的手在动的画面里平均 6～8 ms |
+| 确认 | 剪刀 / 布多等 1 帧；石头等 0.35 s | 上面的规则 |
+| 指令发到灵巧手 | 没有量过 | 要连着灵巧手才能量：`check_revo2_hand` 会打印每个手势"发指令用了多久"和"多久到位"。DDS 连法下官方服务每 10 ms 往串口写一次，所以这一段最多再多等 10 ms |
+| 手指到位 | 估计约 0.3 s，**全程里最长的一段** | 按灵巧手文档的默认值算的，没有量过：四指最快 130°/s、全程 81°，走全程约 0.6 s。所以预备姿势用半握，到石头 / 剪刀 / 布每根手指最多走半程。`READY` 改成 `ROCK`（平时握拳，更像在猜拳）的话，人出剪刀时不用动，但出布 / 剪刀要走全程。实际多久看 `check_revo2_hand` 打印的"多久到位" |
+
+要注意的：
+
+- 一次只认一只手。画面里还有别的手、或者 R1 自己抬起来的灵巧手入镜时，可能认到那只手上。`.env` 的 `RPS_ROI=x0,y0,x1,y1` 可以只在画面的一块里找手；R1 的相机是 146° 广角，人手在画面里很小，也建议裁到人出拳的位置
+- 判断手指伸没伸直用的是关键点之间的距离比，手掌或手背朝着相机时最稳；手指正对着相机伸过来的情况没有试过
+- 灵巧手用 RS485 或 CAN FD 接都行（SDK 自己认；基础版用拨码开关选），左右手都行（出厂从站号左手 126、右手 127，RS485 460800 波特）。握拳的手指位置取自官方示例里全速来回摆的那一组，剪刀和预备姿势是在它的基础上改的；官方文档里没有关于拇指和四指会不会互相挡的说明
+- 灵巧手 SDK：macOS 上 pip 能装到的最新版是 2.0.5（2.0.6 起官方没有发 macOS 的安装包，官方文档现在写的是 2.0.9），Linux 上是 2.0.9。"自动检测会漏掉某些 FTDI 多通道转接器"是 2.0.7 才修的，所以在 Mac 上找不到灵巧手时先填 `REVO2_PORT` 试试。Linux 上官方文档给的系统依赖是 `sudo apt install libusb-1.0-0 libudev1`，串口要有权限（把用户加进 `dialout` 组）
+
+> 状态（2026-12-04）：`checks/check_rps.py` 通过。**真的灵巧手、真的机器人上都还没有跑过。**
+> - 识别器：MediaPipe 自带的 11 张测试照片全对（四指握起来的 4 张——握拳 1 张、竖 / 倒大拇指 3 张 → 石头，V 字 2 张 → 剪刀，张开的手 3 张 → 布，只伸食指 2 张 → 不算）
+> - 出拳主循环：把这些照片拼成 30 fps 的假相机画面，接上真的识别器和主循环，灵巧手用假的——晃拳头时不出，布出现后约 70 ms 发出剪刀，剪刀出现后约 40 ms 发出石头，拳头停住约 375 ms 后发出布，收手 1.5 s 后回到预备姿势；出拳全速、收回慢速；Ctrl-C 和 SIGTERM 都是先停放再断开
+> - Mac 摄像头（本机）：能打开，30 fps，识别一帧约 7 ms。**真人的手认得准不准没有系统地测过**
+> - DDS 连法：在本机回环（lo0）上起一个照官方 `brainco_hand_service` 的 `main.cpp` 写的替身，跑过 `check_revo2_hand --info`（找到服务的话题、连上、读位置，替身一条指令都没收到）、慢速那一遍（全部是速度 190，最后张开）、`robot_view`（`DEVICE=r1`）+ `/api/hand`（预备 190、剪刀 1000，Ctrl-C 时先张开再退出）。替身收到的位置 / 速度和发出的一个数不差
+> - TCP 桥接：`bridge.py` 作为独立进程用 Python 3.9 和 3.10 跑过（下面的 SDK 是假的）：只读的连接不让手动；客户端还连着时 Ctrl-C / SIGTERM 能自己退出，退出前慢速张开并等到位；客户端没停放就断开时自己让手张开。Python 3.12 及以上没有跑过
+> - 本机串口：SDK（2.0.5）装了 Homebrew 的 libusb 之后能加载；接口名、参数类型和"没找到灵巧手"的报错在真的 SDK 上核对过
+>
+> **还不知道的**：这台 R1 的机载电脑上有没有宇树官方的灵巧手服务（官方仓库的说明只写了 G1），机载电脑的 IP / 系统 / Python 版本；几个手势在真手上摆出来像不像、手指会不会互相挡住、多久到位；真人对着 R1 相机出拳（146° 广角画面里手很小、手动得快时画面模糊）。
+
 ## 文件说明
 
 | 文件 | 作用 |
 |---|---|
 | `voice_chat.py` | 入口：Live API 会话、编排各输入/输出协程、半双工；启动时从 robot_view 读动作工具（读不到就只聊天）；`LIVE_MODEL` 选连 Gemini Live 还是 ER2 的 Live 模型（见第 6 节） |
+| `rps_game.py` | 入口：石头剪刀布（第 7 节），不用 Gemini。相机（`DEVICE` 选 Mac / R1）→ `ingestion/gesture` 识别 → `RpsGame` 出拳逻辑（平时摆预备姿势、晃拳头不算、剪刀 / 布连续 2 帧确认、石头要停住 0.35 s、收手 1.5 s 后回到预备姿势、同一拳最多摆 10 s，永远出赢的那个）→ 灵巧手：`robot_view` 开着就把手势 `POST` 给它的 `/api/hand`（`RobotViewHand`，同时把画了手部骨架的相机画面推给 8010 网页右下角的小窗；`DEVICE=r1` 而 `robot_view` 没连着真手时打警告），`robot_view` 没开且 `DEVICE=r1` 就自己连灵巧手（`model_output/hand`）；`play()` 主循环每 2 ms 看一次有没有新的一帧，手势变了才发指令，出拳全速、收回预备姿势慢速；退出（Ctrl-C / SIGTERM / 出错）前先把手慢速张开；`--no-hand` 只打印；规则里的数字在文件开头 |
+| `hand_pose.py` | 把灵巧手摆成一个姿势后退出，手留在那个姿势上（关机前要手攥着时用；别的程序退出时都会把手张开）：参数是姿势名（`rock` / `paper` / `ready` / `scissors`）或 6 个位置，不加参数只读手指位置。一律慢速（`SAFE_SPEED`），读实际位置等到位。`robot_view` 正连着灵巧手时拒绝执行。连法同其它程序（`.env`）；TCP 桥接下会让 `bridge.py` 保持这个姿势（客户端断开、桥接退出时都不张开） |
 | `gemini_client.py` | Vertex / API Key 两种后端的 Client 工厂；`live_model()` 读 `LIVE_MODEL`，`make_er2_client()` 把 SDK 指到代理 `er2-live-proxy` 上（`LIVE_MODEL=er2` 时用） |
 | `er2_live_client.py` | Gemini Robotics-ER 2 的 Live（流式）模型客户端，经 Cloud Run 代理 `er2-live-proxy`，直接用 WebSocket（不经 google-genai SDK），只有文字输出（见第 6 节）。`Er2LiveClient`：建连（取身份令牌 → 握手 → setup）；`ask()` 一问一答、可带一张图；`send_frame()` 推画面帧，`ask(realtime=True)` 离最后一帧至少 1.5 s 才发问题；`send()` / `receive()` 收发原始 Live API 消息；连接被关闭抛 `Er2LiveClosed`，下一次调用自动重新建连（新会话）。`parse_json_answer()` 去掉回答外面的 ``` 围栏再按 JSON 解析。`voice_chat.py` 的 `LIVE_MODEL=er2` 走的是 SDK（`gemini_client.make_er2_client()`），只借用这里的取身份令牌和握手被拒的说明 |
 | `dds_compat.py` | `warm_up_dds_types()`：启动时在主线程预热宇树 SDK 的 DDS 消息类型，规避 cyclonedds 0.10.2 多线程首次初始化的竞态（否则相机 `VideoClient` 和扬声器 `AudioClient` 同时创建会报 `'NoneType' object has no attribute 'SupportsBasic'`）；`voice_chat.py` 的 `main()` 开头调用 |
@@ -151,11 +237,13 @@ export ER2_PROXY_TOKEN="$(gcloud secrets versions access latest --secret=er2-liv
 | `ingestion/camera/pump.py` | 通用摄像头源 → Gemini 推送循环 `pump_video_to_gemini`（按 `VIDEO_FPS` 取最新一帧 JPEG，无新帧不发；可选 `VIDEO_DUMP_DIR` 落盘）；Mac 摄像头与 R1 前置相机共用 |
 | `ingestion/camera/mac/` | Mac 摄像头采集：`config.py` 设备/尺寸/质量，`source.py` `MacCameraSource`（后台线程抓帧 → 最新一帧 JPEG） |
 | `ingestion/camera/r1/` | R1 前置相机采集：`config.py` 帧率/尺寸/质量/RPC 超时，`source.py` `R1CameraSource`（videohub `GetImageSample` 轮询 → 最新一帧 JPEG） |
+| `ingestion/gesture/` | 手势识别（石头剪刀布用，本机算）：`recognizer.py` `GestureRecognizer.recognize(JPEG)` → `HandObservation`（手势 + 手腕位置 + 手掌长度；没看到手返回 None），用 MediaPipe HandLandmarker 的 VIDEO 模式取一只手的 21 个关键点；`classify()` 数手指：四指都弯 = 石头，都直 = 布，食指 + 中指直 = 剪刀，其它不算（不看拇指）；模型文件第一次用时下载到 `assets/mediapipe/`；`config.py` 模型路径 / 下载地址、只在画面哪一块里找手（`RPS_ROI`）、手指伸直的判据 |
 | `model_output/receiver.py` | 接收 Gemini 消息：音频块 / 打断 / 本轮结束 → 扬声器队列；函数调用（tool_call）→ `on_tool_call` 后台执行；`LIVE_MODEL=er2` 时每轮结束把回答文字交给 `speak`（语音合成） |
 | `model_output/tts.py` | `LiveTts`：把一段文字交给 Gemini Live 原样念出来，音频进扬声器队列；`LIVE_MODEL=er2` 时用它播报 ER2 的文字回答。会话常开复用、新会话先热身、音频被截短就重念、用户插话时取消、断线重连 |
 | `model_output/actions/` | LLM 发起的机器人动作：`load_robot_tools()` 启动时 `GET /api/tools` 把 robot_view 的动作变成 Gemini 函数声明；`handle_tool_call()` 把 Gemini 的调用 `POST /api/tools/<名字>` 交给 robot_view，再把结果（计划编号、状态、实际生效参数、警告 / 错误）回给 Gemini。不替人点确认、不等动作做完；point_at 调用时把模型给的点标在它最后看到的那一帧上存盘（`point_overlay.py`，目录 `POINT_DUMP_DIR`）；`config.py` robot_view 地址（读 `ROBOT_VIEW_HOST/PORT`）、HTTP 超时和标点图目录 |
 | `model_output/audio/mac/` | Mac 扬声器播放循环 |
 | `model_output/audio/r1/speaker.py` | R1 扬声器：`R1Speaker`（24→16 kHz 重采样、攒 0.5 s、`PlayStream`）+ `play_to_r1_speaker` 播放循环 |
+| `model_output/hand/` | BrainCo Revo 2 灵巧手：`revo2.py` `Revo2Hand`——三种连法、对外一个接口：本机串口（官方 Python SDK `bc-stark-sdk`）、DDS（机载电脑上的宇树官方 `brainco_hand_service`，`.env` 的 `REVO2_DDS`；每条指令发 1 次再补发 5 次）、TCP 桥接（机载电脑上的 `bridge.py`，`REVO2_HOST`）。`open()` 只连接、不让手动；`show(手势, 速度)` / `set_positions()` 下发 6 个手指的目标位置和速度（只发不等到位，不给速度 = 出拳的全速）；`positions()` 读手指位置；`park()` 停放（慢速张开并等到位，退出前先调它）；`close()`；连不上 / 断了抛 `Revo2Error`。`config.py` 怎么连、两档速度（出拳 `SPEED` / 其它动作 `SAFE_SPEED`）、石头 / 剪刀 / 布和预备姿势各根手指的位置 `POSES`、停放姿势。`bridge.py` 单文件的 TCP 桥接，拷到机载电脑上跑（只用标准库 + `bc-stark-sdk`，本机不 import 它）：一行一条 JSON（`info` / `show` / `positions`），发过指令的客户端断开时让手慢速张开，自己退出前先停放 |
 | `location.py` | 把机器人所在位置注入 system prompt |
 | `assets/r1/` | R1 的 MuJoCo 模型（宇树 BSD-3，见目录内 `LICENSE`）：`scene_sim.xml` 场景（地板、灯光）include `R1_sim.xml`（R1 本体：官方 unitree_mujoco 模型 + 可动的头部关节，共 31 个执行器），网格在 `meshes/` |
 | `robot_view/` | R1 的 MuJoCo 网页 3D 视图（搭建中；`.venv/bin/python -m robot_view` 后打开 http://127.0.0.1:8010/ ，同一时间只有一种模式生效）。`DEVICE=mac` 本地仿真：物理线程实时跑，运控替身让 R1 站着（FSM 811 的简化版）；`DEVICE=r1` 数字孪生：订阅真机 `rt/lowstate` 实时回显（需要 `ROBOT_IFACE`）。两种模式都有动作审核页面 http://127.0.0.1:8010/review ：生成 / 存盘 / 审核 / 发送头部动作，mac 下发给仿真，r1 下发布到真机 `rt/arm_sdk`（只发这一个话题）。包顶层是两种模式共用的：`config.py` 模型路径 / 真机电机槽位布局 / 默认站姿 `STAND_POSE` / 监听地址 / 推流帧率，`model.py` `load_r1()` 加载模型并建立"电机槽位 → 关节 → qpos 地址"对应表（加载时核对布局），`R1Model` 按槽位读写关节角；`pose.py` 摆成站姿并贴地；`scene_export.py` 把模型翻译成浏览器能画的 JSON + 网格二进制，取各 body 位姿；`server.py` FastAPI 服务（`/api/scene`、`/api/mesh/<i>`、WebSocket `/ws` 推位姿）；`__main__.py` 入口，按 `DEVICE` 选位姿来源和动作发送目标；`static/` 前端（3D 视图 + 审核页面；three.js r170 放在 `static/vendor/`，MIT） |
@@ -164,6 +252,7 @@ export ER2_PROXY_TOKEN="$(gcloud secrets versions access latest --secret=er2-liv
 | `robot_view/execution/` | 执行层（两种模式共用）：`manager.py` `ActionManager.create_plan(tool, 参数)` 计划存盘（`tmp/action_plans/*.json`）+ 审核开关 + 发送前核对（文件 sha256、起始姿势）+ 100 Hz 发送线程 + 发送记录（`*.sent.jsonl`，每行一条实际发出的 `LowCmd_` + 发完这条时读到的实测关节角 `measured_q`；发送结束后算每个在动关节的跟踪误差：停稳后差多少 / 全程最大，写进计划概要 `tracking` 并打日志）+ 中止 / 出错 / 退出时 1 s 平滑释放 + 发送中每帧安全检查（发给谁由 `deliver` 决定：仿真 / 真机）；`review_api.py` 审核页面接口（`/review`、`/api/actions/*`、`GET /api/tools` 动作列表、`GET /api/actions/<编号>/sent` 实测角度和跟踪误差（审核页面在曲线上用虚线叠加实测）、`POST /api/tools/<名字>` 生成计划——以后 voice_chat 的 LLM 也走这个接口）；`config.py` 审核开关默认值 / 计划目录 / 起始姿势容差 |
 | `robot_view/twin/` | 数字孪生专用（`DEVICE=r1`）：`config.py` 状态订阅 / 发送话题 / 跟踪误差阈值，`state.py` `R1StateSource`（订阅真机 `rt/lowstate` → 最新一份 35 个关节角 / IMU / motorstate），`robot.py` `TwinRobot`（真机实测关节角 + IMU 横滚俯仰 → 3D 姿态；给动作提供起始姿势；`check_safe()` 状态断线 / 电机报错 / 跟踪误差 → 中止），`sender.py` `ArmSdkPublisher`（把计划里的 `LowCmd_` 原样发布到真机 `rt/arm_sdk`） |
 | `robot_view/sim/` | 本地仿真专用：`config.py` 物理步长 / PD 增益 / 扶正力矩 / 仿真接收端超时，`stand_in.py` `StandIn` 运控替身（26 个关节 PD 拉向站姿 + 骨盆虚拟扶正力矩 + 按权重叠加收到的 arm_sdk 报文），`simulator.py` `Simulator` 物理线程（每 2 ms `mj_step`，按真实时间节奏）+ `frame()` 给网页取最新一帧 + `receive_arm_sdk()` 收报文 |
+| `robot_view/hand.py` | robot_view 里的灵巧手（增量，R1 原有的仿真 / 孪生 / 审核逻辑不变）：`HandController` 记着灵巧手的目标位置和速度，随 `/ws` 推给网页，画在 R1 右手腕上（`static/revo2_hand.js`，按文档的电机速度做动画）。`DEVICE=r1` 时启动就按 `.env` 的连法连真手（只连接、不让手动；连不上只打警告，3D 照常）、把画面先摆成真手当前的样子，收到指令先发给真手、发成功了才改画面的状态，退出时先停放。接口：`GET` / `POST /api/hand`（手势或 6 个位置 + 速度；发给真手失败返回 502）、`POST /api/hand/frame` + `GET /api/hand/camera.mjpeg`（`rps_game.py` 推来的相机画面，网页右下角的小窗）。灵巧手不走动作审核：一个动作就是一条"目标位置 + 速度"指令，不是逐帧的 `rt/arm_sdk` 报文 |
 | `checks/` | 检查脚本，手动运行，运行时代码不依赖它们；在仓库根目录用 `.venv/bin/python -m checks.<脚本名>` 运行 |
 | `checks/check_api.py` | Gemini 连通性检查（会真的调一次 API） |
 | `checks/check_er2_live.py` | ER2 Live 客户端检查：离线部分在本机起一个假代理，按 `er2-live-proxy` 的行为回消息（不需要凭据）；在线部分真的连代理（需要 `ER2_PROXY_TOKEN` 和有调用权限的 gcloud 登录，`--offline` 跳过；`--image <文件>` 再用一张真实图片问一句） |
@@ -175,3 +264,5 @@ export ER2_PROXY_TOKEN="$(gcloud secrets versions access latest --secret=er2-liv
 | `checks/check_actions.py` | 动作下发检查（离线）：Tool 层（函数声明、参数校验、调试动作不给 LLM）、调试动作 jog_joint 与自碰撞检查（碰到身体的计划被拒绝、只有中途中止才会碰的情况也能查出、发给真机必须带检查）、point_right（独立正运动学验证指向误差、指不到时拒绝、方向网格全部可达、在仿真里执行后实测姿态的手指向目标）、point_at（已知点投影到画面再交回能还原、左边 / 太近拒绝、头转过后方向跟着变、`.env` 相机参数生效）、voice_chat 只转发声明过的动作、point_at 存标点图、通用轨迹层（多段首尾相接、未提及关节不动、按关节限速 / 限位）、look 规划（帧数、限位与速度）、报文格式（完整 `LowCmd_`、float32、用 unitree_sdk2py 序列化往返一致、官方接管 / 释放要求）、存盘与审核（不确认不发、发出的 = 计划文件 = 发送记录、拒绝 / 审核关、文件被改或姿势变了拒发、中止时平滑释放、孪生模式只存不发）、仿真执行（头跟上并回正、身体不晃）、接收端超时 |
 | `checks/check_twin.py` | 真机链路检查（不需要真机）：自己扮演假机器人，在回环网卡 lo0 / DDS 域 1 上收发 `rt/lowstate`、`rt/arm_sdk`；验证订阅、孪生回显、发出的每条 `LowCmd_` = 计划文件 = 发送记录、断线 / 电机报错 / 跟踪误差时中止并平滑释放 |
 | `checks/probe_dds.py` | 真机 DDS 排查（连真机）：一次只建一种 DDS 实体（`--mode reader` 只订阅 `rt/lowstate` / `writer` 只建 `rt/arm_sdk` writer / `both`），从不调用 `Write()`，每秒打印 lowstate 频率；不依赖 robot_view，可用不同环境跑同一脚本做对比（就是靠它定位出 cyclonedds 11 会让 R1 零力矩） |
+| `checks/check_rps.py` | 石头剪刀布检查（不开相机、不连灵巧手、不连机器人）：数手指的规则（画出来的手骨架，拇指摆法 / 朝向 / 大小不影响结果）、出拳逻辑（晃拳头不出、第 2 帧出、拳头停够才出布、一帧认错不理、收手后回到预备姿势、中途换手势跟着换、同一拳摆满 10 s 收回）、灵巧手的本机串口连法（SDK 换成假的：发出的位置 = `POSES`、出拳用 `SPEED`、其它用 `SAFE_SPEED`、停放等到位）和 TCP 桥接（本机回环上起真的 `BridgeServer`：只读的连接不让手动、客户端断开后手张开）、主循环（假相机 / 假识别器 / 假灵巧手）、真的加载一次 MediaPipe 模型、robot_view 的 `/api/hand`（连着真手时原样下发、发失败返回 502 且画面不变、`.env` 里的连法对 robot_view 生效）、DDS 连法（本机回环 lo0 / 域 1 上起一个假的宇树 `brainco_hand_service`：指令原样到达、读状态、停放、状态断流时报错） |
+| `checks/check_revo2_hand.py` | Revo 2 灵巧手检查（要连着灵巧手，连法按 `.env`）。`--info` 只读、**手不会动**：`DEVICE=r1` 时先在机器人网络上找宇树官方灵巧手服务的话题、提示 `.env` 该怎么设，再连上打印设备信息和手指位置。不加参数（**手指会动**）：慢速（`SAFE_SPEED`）依次摆 预备 → 石头 → 预备 → 布 → 预备 → 剪刀，每 20 ms 读一次手指位置，打印每个手势多久到位，有一个没到位就停下。`--fast`：慢速全部到位之后，再用出拳的速度摆一遍并计时。会动的两种在结束 / 出错 / Ctrl-C / SIGTERM 时都先慢速张开（停放）再断开。`-y` 不等回车确认 |

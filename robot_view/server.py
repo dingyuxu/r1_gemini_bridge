@@ -37,14 +37,16 @@ log = logging.getLogger("robot_view.web")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
-def create_app(model: mujoco.MjModel, scene: dict, get_frame: Callable[[], dict], mode: str) -> FastAPI:
+def create_app(model: mujoco.MjModel, scene: dict, get_frame: Callable[[], dict], mode: str,
+               lifespan=None) -> FastAPI:
     """
     model     : 已加载的 MjModel（给 /api/mesh 取网格用）
     scene     : export_scene(model) 的结果
-    get_frame : 返回当前一帧 {"t", "rtf", "xpos", "xquat"}；会被频繁调用，要快
-    mode      : 显示在网页上的模式，"sim"（本地仿真）/ "static"（静态）
+    get_frame : 返回当前一帧 {"t", "rtf", "xpos", "xquat"}（可带 "hand"）；会被频繁调用，要快
+    mode      : 显示在网页上的模式，"sim"（本地仿真）/ "twin"（数字孪生）
+    lifespan  : 可选 FastAPI lifespan（用于随服务启停灵巧手连接）
     """
-    app = FastAPI(title="R1 robot_view", docs_url=None, redoc_url=None)
+    app = FastAPI(title="R1 robot_view", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     period = 1.0 / config.STREAM_HZ
 
