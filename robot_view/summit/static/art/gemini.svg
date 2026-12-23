@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+  <defs>
+    <radialGradient id="r" cx="0" cy="0" r=".85"><stop stop-color="#ea4335"/><stop offset=".42" stop-color="#ea4335"/><stop offset=".78" stop-color="#ea4335" stop-opacity="0"/></radialGradient>
+    <radialGradient id="y" cx=".03" cy=".58" r=".43"><stop stop-color="#fbbc04"/><stop offset=".36" stop-color="#fbbc04"/><stop offset="1" stop-color="#fbbc04" stop-opacity="0"/></radialGradient>
+    <radialGradient id="g" cx=".23" cy="1" r=".54"><stop stop-color="#34a853"/><stop offset=".48" stop-color="#34a853"/><stop offset="1" stop-color="#34a853" stop-opacity="0"/></radialGradient>
+    <path id="star" d="M20 0C22 12 28 18 40 20 28 22 22 28 20 40 18 28 12 22 0 20 12 18 18 12 20 0Z"/>
+  </defs>
+  <use href="#star" fill="#4285f4"/><use href="#star" fill="url(#r)"/><use href="#star" fill="url(#y)"/><use href="#star" fill="url(#g)"/>
+</svg>

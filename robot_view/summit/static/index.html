@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini Robotics · Summit</title>
+  <link rel="icon" href="art/gemini.svg">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="game.css">
+  <link rel="stylesheet" href="planner.css">
+  <link rel="stylesheet" href="simulation.css">
+  <script type="importmap">
+    {"imports":{"three":"/vendor/three.module.js","three/addons/":"/vendor/addons/"}}
+  </script>
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><img src="art/gemini.svg" alt="">Gemini Robotics</div>
+    <nav class="switch" aria-label="演示切换">
+      <a href="#game" aria-current="page"><svg><use href="icons.svg#game"/></svg>猜拳对战</a>
+      <a href="#sim"><svg><use href="icons.svg#robot"/></svg>R1 仿真对话</a>
+    </nav>
+    <div class="utilities">
+      <button id="sound" class="round" title="关闭音效" aria-label="音效" aria-pressed="true"><svg><use href="icons.svg#speaker"/></svg></button>
+      <button id="fullscreen" class="round" title="进入全屏" aria-label="进入全屏"><svg><use href="icons.svg#fullscreen"/></svg></button>
+    </div>
+  </header>
+  <main>
+    <section id="game" class="demo" aria-labelledby="gameTitle">
+      <div class="heading">
+        <h1 id="gameTitle">石头剪刀布<svg class="emphasis" viewBox="0 0 40 38" aria-hidden="true"><path d="M5 19 7 4m9 19L28 8m-6 24 14-4"/></svg></h1>
+        <div class="modes">
+          <label class="model"><img src="art/gemini.svg" alt=""><select id="gameModel" aria-label="猜拳识别模型" disabled><option value="er2">Gemini Robotics-ER 2</option></select></label>
+          <div class="switch" role="group" aria-label="出拳方式">
+            <button data-mode="cloud" aria-pressed="true"><svg><use href="icons.svg#spark"/></svg>模型识别</button>
+            <button data-mode="local" aria-pressed="false" title="Mac 本地 MediaPipe 识别"><svg><use href="icons.svg#camera"/></svg>本地识别</button>
+            <button data-mode="manual" aria-pressed="false"><svg><use href="icons.svg#pointer"/></svg>手动出拳</button>
+          </div>
+          <button class="subtle" id="reset" title="重置比分"><svg><use href="icons.svg#reset"/></svg>重置比分</button>
+        </div>
+      </div>
+      <div id="arena">
+        <div class="field warm"></div><div class="field cool"></div>
+        <div class="scoreboard">
+          <div id="round">ROUND 01</div>
+          <div class="score" aria-label="比分"><span id="yours">0</span><i></i><span id="theirs">0</span></div>
+        </div>
+        <div class="team player">
+          <div class="name"><span><svg><use href="icons.svg#person"/></svg></span>玩家</div>
+          <div class="sprite"><img id="you" src="art/you-rock.webp" alt="玩家的石头"></div>
+          <div class="preview" hidden><video id="camera" playsinline muted></video><canvas id="skeleton"></canvas></div>
+          <strong class="throw" id="humanThrow" hidden></strong>
+        </div>
+        <div class="team machine">
+          <div class="name"><span><svg><use href="icons.svg#robot"/></svg></span>必胜机器人</div>
+          <div class="sprite"><img id="bot" src="art/bot-paper.webp" alt="机器人的布"></div>
+          <strong class="throw" id="botThrow" hidden></strong>
+        </div>
+        <div class="clash"><img src="art/vs.svg" alt="对战"><span id="count" hidden></span></div>
+        <div id="outcome" hidden>机器人赢了！</div>
+      </div>
+      <div class="game-controls">
+        <button id="start" class="primary"><svg><use href="icons.svg#play"/></svg><span>开始对战</span><kbd>Space</kbd></button>
+        <div id="choices" hidden>
+          <button data-gesture="rock"><img src="art/you-rock.webp" alt="">石头<kbd>1</kbd></button>
+          <button data-gesture="scissors"><img src="art/you-scissors.webp" alt="">剪刀<kbd>2</kbd></button>
+          <button data-gesture="paper"><img src="art/you-paper.webp" alt="">布<kbd>3</kbd></button>
+        </div>
+        <div class="feedback" role="status">
+          <p id="gameHint">在 GO 时出拳，每局仅发送一张画面给 ER2</p>
+          <code id="action" hidden></code>
+        </div>
+      </div>
+    </section>
+    <section id="sim" class="demo" aria-labelledby="simTitle" hidden>
+      <div class="heading">
+        <h1 id="simTitle">R1 仿真对话<svg class="emphasis" viewBox="0 0 40 38" aria-hidden="true"><path d="M5 19 7 4m9 19L28 8m-6 24 14-4"/></svg></h1>
+        <label class="model"><img src="art/gemini.svg" alt=""><select id="talkModel" disabled aria-label="对话模型"><option>正在读取模型…</option></select></label>
+        <label class="model" hidden><img src="art/gemini.svg" alt=""><select id="planModel" aria-label="任务规划模型" disabled><option value="local">本地示例</option></select></label>
+      </div>
+      <div class="lab">
+        <div class="world">
+          <div id="viewport">
+            <div id="loadScene" role="status">正在加载 R1 模型…</div>
+            <div class="sim-label"><i></i>Unitree R1 <span>MuJoCo 仿真</span></div>
+            <div class="angles"><span>头部偏航 <b id="yaw">—</b></span><span>右肩俯仰 <b id="shoulder">—</b></span></div>
+            <span id="targetTag" hidden></span>
+            <div class="view-tools">
+              <button id="tableView" class="view-link" aria-label="桌面近景">桌面</button>
+              <button id="overhead" class="view-link" aria-label="俯视桌面">俯视</button>
+              <button id="homeView" title="重置视角" class="round" aria-label="重置视角"><svg><use href="icons.svg#reset"/></svg></button>
+              <button id="worldView" title="切换机器人正面与现场投影视角" class="round" aria-label="切换投影视角" hidden><svg><use href="icons.svg#image"/></svg></button>
+            </div>
+            <div id="lens" hidden>
+              <video id="eyes" muted playsinline hidden></video>
+              <span id="aim" hidden></span>
+              <button id="closeLens" class="round" aria-label="关闭场景投影"><svg><use href="icons.svg#close"/></svg></button>
+              <small>点画面指向 · 估计距离</small>
+            </div>
+            <div class="telemetry"><span id="moving" role="status">等待仿真</span><time id="clock"></time></div>
+          </div>
+          <div id="sceneItems" hidden></div>
+          <div class="sources" hidden>
+            <button id="example" aria-pressed="true"><svg><use href="icons.svg#image"/></svg>示例桌面</button>
+            <button id="snap"><svg><use href="icons.svg#photo"/></svg>拍照</button>
+            <button id="upload"><svg><use href="icons.svg#upload"/></svg>上传</button>
+            <input type="file" id="file" accept="image/png,image/jpeg,image/webp" hidden>
+            <button id="showSource">查看原图</button>
+          </div>
+          <div class="quick" role="group" aria-label="本地仿真动作">
+            <span>快捷动作</span><button data-action="wave">挥手</button><button data-action="nod">点头</button>
+            <button data-action="look">向左看</button><button data-action="point_right">指向右前方</button>
+            <button id="halt" disabled><svg><use href="icons.svg#stop"/></svg>停止</button>
+          </div>
+        </div>
+        <div class="dialog">
+          <nav class="panel-switch switch" aria-label="R1 工作区">
+            <a href="#sim"><svg><use href="icons.svg#mic"/></svg>对话</a>
+            <a href="#sim/plan"><svg><use href="icons.svg#steps"/></svg>任务规划</a>
+          </nav>
+          <div id="plan" class="side-panel" hidden>
+            <form id="request">
+              <input id="task" aria-label="桌面任务" maxlength="300" required value="把笔放到本子上" placeholder="描述桌面任务…" autocomplete="off">
+              <button class="primary" id="generate"><svg><use href="icons.svg#spark"/></svg><span>生成指令</span></button>
+            </form>
+            <p id="privacy">本地桌面 · 使用简化抓取，松开后模拟重力与接触</p>
+            <div class="sequence-head">
+              <h2>动作步骤</h2><span id="origin">本地示例</span>
+              <button id="copy" class="round" aria-label="复制全部指令" title="复制全部指令"><svg><use href="icons.svg#copy"/></svg></button>
+            </div>
+            <div class="track">
+              <ol id="steps"></ol>
+              <div id="empty" role="status" hidden><svg><use href="icons.svg#steps"/></svg><span></span><button id="restore">恢复本地示例</button></div>
+            </div>
+            <div class="transport">
+              <input type="range" id="seek" aria-label="仿真回放进度" min="0" max="1000" value="0">
+              <button id="prev" class="round" title="上一步" aria-label="上一步"><svg><use href="icons.svg#back"/></svg></button>
+              <button id="play" class="primary"><svg><use href="icons.svg#play"/></svg><span>运行仿真</span></button>
+              <button id="next" class="round" title="下一步" aria-label="下一步"><svg><use href="icons.svg#next"/></svg></button>
+              <button id="rewind" class="round" title="回到起点" aria-label="回到起点"><svg><use href="icons.svg#reset"/></svg></button>
+              <span id="progress"></span>
+            </div>
+          </div>
+          <div class="side-panel" id="chat">
+          <div class="dialog-head"><h2><svg><use href="icons.svg#spark"/></svg><span id="talkMode">实时对话</span></h2><span id="provider"></span>
+            <button class="round" id="clearTalk" aria-label="清空会话" title="清空会话"><svg><use href="icons.svg#reset"/></svg></button>
+          </div>
+          <div id="messages" role="log" aria-live="polite"></div>
+          <div class="talk-controls">
+            <div class="presets" aria-label="快速规划桌面任务">
+              <button data-sample="pen"><svg><use href="icons.svg#steps"/></svg>把笔放到本子上</button>
+              <button data-sample="eraser">换成橡皮</button>
+            </div>
+            <div class="talk-state"><i></i><span id="state" role="status">未连接</span><button id="scan" hidden>扫描场景</button></div>
+            <form id="talkForm"><input id="words" maxlength="600" placeholder="输入消息或动作指令…" aria-label="对 R1 说" autocomplete="off"><button class="primary" id="sendWords" title="发送消息" aria-label="发送消息"><svg><use href="icons.svg#send"/></svg></button></form>
+            <div class="media-row">
+              <button id="speak" class="primary" disabled><svg><use href="icons.svg#mic"/></svg><span>开始对话</span></button>
+              <button id="showCamera" aria-pressed="false"><svg><use href="icons.svg#camera"/></svg><span>摄像头</span></button>
+            </div>
+            <p id="shareHint">麦克风和摄像头默认关闭，仅控制本地仿真。</p>
+          </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <dialog id="sourceDialog" aria-labelledby="sourceTitle">
+    <div class="source-head"><h2 id="sourceTitle">场景原图</h2><button id="closeSource" class="round" aria-label="关闭原图"><svg><use href="icons.svg#close"/></svg></button></div>
+    <div id="scene">
+      <div id="still"><img id="desk" src="art/desk.jpg" alt="桌面源图" draggable="false"><div id="marks"></div><div id="point" hidden><b></b></div></div>
+      <video id="finder" playsinline muted hidden></video>
+    </div>
+    <div id="shutter" hidden>请尽量从正上方拍摄桌面<button id="takePhoto" class="primary">拍摄</button></div>
+    <div id="annotate" hidden>
+      <label>物品 <select id="kind"><option value="pen">笔</option><option value="book">本子</option><option value="eraser">橡皮</option><option value="cup">杯子</option><option value="bottle">瓶子</option><option value="ball">球</option><option value="box">盒子</option></select></label>
+      <span id="markHint">点原图放置物体</span><button id="undo">撤销</button><button class="primary" id="applyScene">生成桌面</button>
+    </div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

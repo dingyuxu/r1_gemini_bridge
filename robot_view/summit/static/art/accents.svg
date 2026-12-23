@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 460" preserveAspectRatio="none" fill="white">
+  <path d="M156 268q4 28 25 31-21 4-25 30-3-26-25-30 22-3 25-31Z"/>
+  <path d="M106 226q2 12 13 15-11 2-13 14-2-12-13-14 11-3 13-15Zm318 88q3 21 19 24-16 3-19 23-3-20-19-23 16-3 19-24Z" opacity=".9"/>
+  <path d="M51 352q2 13 12 15-10 1-12 14-2-13-12-14 10-2 12-15Zm396-293q3 20 17 22-14 3-17 21-2-18-17-21 15-2 17-22Z" opacity=".78"/>
+  <g stroke="white" stroke-width="8" stroke-linecap="round" opacity=".9"><path d="m204 147-37-21m52 4-17-34m-6 76-32-3"/></g>
+</svg>

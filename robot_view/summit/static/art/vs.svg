@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 206">
+  <defs>
+    <path id="bolt" d="M123 10 54 116h39l-27 80 94-111h-44l58-75Z"/>
+    <path id="letters" fill-rule="evenodd" d="M11 65h33l8 51 31-51h33l-56 83H27ZM187 91c-9-5-19-8-30-8-9 0-14 2-15 6-2 5 5 6 15 8 22 5 31 11 27 26-4 18-22 27-50 27-18 0-34-4-44-11l15-19c9 6 21 10 34 10 8 0 13-2 14-6 1-4-4-6-17-9-20-4-29-11-25-26 5-18 23-27 50-27 16 0 30 3 39 9Z"/>
+  </defs>
+  <g stroke-linejoin="round" transform="rotate(-7 105 103)">
+    <use href="#bolt" fill="#ffca14" stroke="white" stroke-width="9"/>
+    <use href="#letters" stroke="white" stroke-width="16"/>
+    <use href="#letters" fill="#17233f"/>
+  </g>
+</svg>
