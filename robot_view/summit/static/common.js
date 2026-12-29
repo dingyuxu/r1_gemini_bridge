@@ -2,7 +2,21 @@ export const $ = selector => document.querySelector(selector);
 export const icon = (node, name) => node.querySelector('use').setAttribute('href', `icons.svg#${name}`);
 
 // 仅表示本机配置了凭据，不代表已连通模型。
-export const modelStatus = fetch('/api/status').then(response => response.json());
+export const modelStatus = fetch('/api/status', {cache:'no-store', signal:AbortSignal.timeout(20000)})
+  .then(response => {
+    if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
+      throw new Error(`模型配置请求失败（HTTP ${response.status}），请确认登录状态。`);
+    }
+    return response.json();
+  });
+
+export function startupError(text, error) {
+  console.error(text, error);
+  const banner = $('#bootError');
+  banner.dataset.failed = 'true';
+  banner.querySelector('span').textContent = text;
+  banner.hidden = false;
+}
 
 let toastTimer;
 export function toast(message) {

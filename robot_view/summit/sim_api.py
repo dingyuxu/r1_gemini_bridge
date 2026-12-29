@@ -10,9 +10,8 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from gemini_client import model_name
 from . import models
-from .dialogue import Motion, Question, converse
+from .dialogue import Motion
 from .environment import Layout, Shape, settle
 
 log = logging.getLogger(__name__)
@@ -37,6 +36,12 @@ box 从左上角 [0,0] 到右下角 [1000,1000] 归一化整数。distance_m 是
 
 
 async def same_origin(ws: WebSocket) -> bool:
+    hosted_origin = getattr(ws.app.state, 'hosted_origin', None)
+    if hosted_origin:
+        if ws.headers.getlist('origin') == [hosted_origin]:
+            return True
+        await ws.close(code=1008)
+        return False
     if ws.headers.get("origin") != f"http://{ws.headers.get('host')}":
         await ws.close(code=1008)
         return False
@@ -58,8 +63,8 @@ class SimulationRoom:
                     instance.start()
                     self.simulation = instance
                 except Exception as exc:
-                    log.error("初始化 R1 失败：%s", type(exc).__name__)
-                    raise HTTPException(503, "请检查本地 MuJoCo 与 R1 模型文件") from None
+                    log.error("初始化机器人失败：%s", type(exc).__name__)
+                    raise HTTPException(503, "机器人仿真初始化失败，请检查仿真环境和模型文件") from None
             return self.simulation
 
     async def close(self):
@@ -80,13 +85,14 @@ class SimulationRoom:
             from ..motion.camera import active_camera
             sim = await self.get()
             cam = active_camera()
-            return {**sim.scene, 'poses': sim.frame(), 'camera': {'hfov': cam.hfov_deg, 'pitch': cam.pitch_down_deg,
+            return {**sim.scene, 'model': 'humanoid', 'poses': sim.frame(), 'camera': {'hfov': cam.hfov_deg, 'pitch': cam.pitch_down_deg,
                     'offset': cam.pos, 'aspect': cam.aspect, 'calibrated': bool(cam.verified)}}
 
         @app.get('/api/sim/table')
         async def table():
+            from . import desk_game
             from .tabletop import scene_layout
-            return scene_layout()
+            return desk_game.layout(scene_layout())
 
         @app.post('/api/sim/layout')
         async def layout(items: Layout):
@@ -112,6 +118,25 @@ class SimulationRoom:
                         log.warning('桌面仿真未通过：%s', type(exc).__name__)
                         raise HTTPException(422, '桌面轨迹未通过仿真检查，本次只展示步骤') from None
             return simulations[item]
+
+        # 猜拳只取固定的离线轨迹，不接收关节参数，也不改变实时仿真状态。
+        hand_lock = asyncio.Lock()
+        hand_motion = None
+
+        @app.get('/api/sim/hand')
+        async def hand():
+            nonlocal hand_motion
+            from .simulation import build_hand_motion
+            async with hand_lock:
+                if hand_motion is None:
+                    try:
+                        data = await asyncio.to_thread(build_hand_motion)
+                        hand_motion = await asyncio.to_thread(
+                            JSONResponse, data, headers={'Cache-Control': 'private, max-age=3600'})
+                    except (ValueError, RuntimeError) as exc:
+                        log.warning('猜拳仿真未通过：%s', type(exc).__name__)
+                        raise HTTPException(422, '猜拳动作未通过仿真检查') from None
+            return hand_motion
 
         @app.get('/api/sim/mesh/{index}')
         async def mesh(index: int):
@@ -139,11 +164,12 @@ class SimulationRoom:
         async def live(ws: WebSocket, model: str):
             if not await same_origin(ws):
                 return
-            if model != model_name() or not models.available():
+            stream = models.streams().get(model)
+            if not stream or not stream.enabled:
                 await ws.close(code=1008)
                 return
             from .live import live_chat
-            await live_chat(ws, await self.get(), model)
+            await live_chat(ws, await self.get(), stream)
 
         @app.post('/api/sim/motion')
         async def motion(command: Motion):
@@ -159,24 +185,12 @@ class SimulationRoom:
                 self.simulation.abort()
             return {'stopping': True}
 
-        @app.post('/api/sim/talk')
-        async def talk(request: Request, question: Question):
-            async with model_request('模型回复格式不正确，请换一种说法', question.model):
-                reply = await asyncio.wait_for(converse(question), 35)
-            result = {'transcript': reply.transcript, 'reply': reply.reply}
-            if reply.motion and not await request.is_disconnected():
-                sim = await self.get()
-                try:
-                    result['motion'] = await sim.execute(reply.motion.name, reply.motion.args)
-                except ValueError as exc:
-                    result['reply'] = f'仿真未执行：{exc}'
-            return result
-
         @app.post('/api/sim/scan')
-        async def scan(request: Request, model: models.MultimodalModel):
+        async def scan(request: Request, model: models.StreamKey):
+            stream = models.streams()[model]
             photo = await frame(request)
-            async with model_request('物品位置无法解析，请换一张清晰的画面', model):
-                env = await asyncio.wait_for(models.generate(model, SCAN, Environment, jpeg=photo), 30)
+            async with model_request('物品位置无法解析，请换一张清晰的画面', stream):
+                env = await asyncio.wait_for(models.stream_image(stream, SCAN, Environment, photo), 30)
             boxes = []
             for item in env.objects:
                 y, x, bottom, right = item.box

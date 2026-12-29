@@ -9,7 +9,7 @@ from google.genai import types
 from pydantic import BaseModel, ValidationError
 
 from er2_live_client import Er2LiveAuthError, Er2LiveClient, Er2LiveError, parse_json_answer
-from gemini_client import ER2_MODEL
+from gemini_client import ER2_MODEL, make_er2_client
 
 Response = TypeVar("Response", bound=BaseModel)
 
@@ -27,23 +27,36 @@ def backend() -> str | None:
     return None
 
 
+def proxy_client() -> genai.Client:
+    # 公用 CLI 客户端遇到配置错误会退出；网页只结束本会话，不回显凭据或底层错误。
+    try:
+        return make_er2_client()
+    except SystemExit:
+        raise Er2LiveAuthError("ER2 代理认证失败") from None
+
+
+async def image_text(client, prompt: str, jpeg: bytes) -> str:
+    """Vertex 返回 model_turn 文本，现有代理也可能在 output_transcription 中返回。"""
+    async with client.live.connect(model=ER2_MODEL, config={"response_modalities": ["TEXT"]}) as session:
+        await session.send_client_content(turns=types.Content(role="user", parts=[
+            types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"), types.Part.from_text(text=prompt),
+        ]), turn_complete=True)
+        transcript, text = [], []
+        async for msg in session.receive():
+            content = msg.server_content
+            if not content:
+                continue
+            if content.output_transcription and content.output_transcription.text:
+                transcript.append(content.output_transcription.text)
+            if content.model_turn:
+                text.extend(p.text for p in content.model_turn.parts or [] if p.text and not p.thought)
+        return "".join(text or transcript).strip()
+
+
 async def _direct(prompt: str, jpeg: bytes) -> str:
     # 与参考仓库相同的 Developer Live API。明确指定 ER2，不复用语音聊天的模型选择。
     async with genai.Client(vertexai=False, api_key=os.environ["GEMINI_API_KEY"].strip()).aio as client:
-        async with client.live.connect(model=ER2_MODEL, config={"response_modalities": ["TEXT"]}) as session:
-            await session.send_client_content(turns=types.Content(role="user", parts=[
-                types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"), types.Part.from_text(text=prompt),
-            ]), turn_complete=True)
-            transcript, text = [], []
-            async for msg in session.receive():
-                content = msg.server_content
-                if not content:
-                    continue
-                if content.output_transcription and content.output_transcription.text:
-                    transcript.append(content.output_transcription.text)
-                if content.model_turn:
-                    text.extend(p.text for p in content.model_turn.parts or [] if p.text and not p.thought)
-            return "".join(transcript or text).strip()
+        return await image_text(client, prompt, jpeg)
 
 
 async def ask_json(prompt: str, jpeg: bytes, schema: type[Response]) -> Response:

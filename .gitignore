@@ -13,6 +13,7 @@ dist/
 
 # 运行时自动下载的模型（石头剪刀布的手部关键点模型，约 8 MB，见 ingestion/gesture/config.py）
 assets/mediapipe/
+robot_view/summit/static/vision-*/
 
 # 录音 / 临时文件
 tmp/

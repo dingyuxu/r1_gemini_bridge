@@ -54,6 +54,46 @@ def _gesture(name: str, q) -> list[Segment]:
             Segment(rest, 2.0)]
 
 
+def build_hand_motion() -> dict:
+    """猜拳共用一条离线手臂轨迹。手指只有显示模型，由浏览器在最后一拍决定手形。"""
+    sim = Simulator(load_r1())  # 不启动线程，也不接管其他观众正在操作的实时 R1。
+    dt = sim.model.opt.timestep
+    for _ in range(round(0.6 / dt)):
+        sim.step()
+    q = sim.joint_angles()
+    arm = ('right_shoulder_pitch', 'right_shoulder_roll', 'right_shoulder_yaw', 'right_elbow', 'right_wrist_roll')
+    rest = {name: float(q[BY_NAME[name].slot]) for name in arm}
+
+    # 屈肘、掌心朝前，握拳上下摇两次，再向观众亮手。角度单位为度。
+    up = dict(zip(arm, map(math.radians, (-58, -26, -28, -30, -77))))
+    down = {"right_shoulder_pitch": math.radians(-44), "right_elbow": math.radians(-18)}
+    show = {"right_shoulder_pitch": math.radians(-53), "right_elbow": math.radians(-22)}
+    segments = [Segment(up, 1.5, 0.06)]
+    for _ in range(2):
+        segments.extend([Segment(down, 0.26), Segment(up, 0.26, 0.06)])
+    segments.extend([Segment(show, 0.25, 1.85, 'show'), Segment(rest, 1.4, label='rest')])
+    plan = plan_motion({j.slot: float(q[j.slot]) for j in JOINTS}, segments)
+    report = SelfCollisionChecker(sim.r1).check(plan['frames'], q)
+    if not report['ok']:
+        raise ValueError(report['violation'])
+
+    # 按规划后的实际时刻切换手形；关节限速延长动作时，手指也不会抢拍。
+    hz = plan['frame_hz']
+    starts = {s['label']: s['frames'][0] / hz for s in plan['segments']}
+    substeps = round(1 / (dt * hz))
+    stride = round(hz / 25)
+    frames = []
+    for i, cmd in enumerate(plan['frames']):
+        sim.receive_arm_sdk(cmd['msg'])
+        for _ in range(substeps):
+            sim.step()
+        if i % stride == 0 or i == plan['n_frames'] - 1:
+            angles = sim.joint_angles()
+            frames.append({**sim.frame(), 't': cmd['t'],
+                           'joints_deg': {j.name: round(math.degrees(angles[j.slot]), 2) for j in JOINTS}})
+    return {'frames': frames, 'show_s': starts['show'], 'rest_s': starts['rest']}
+
+
 class SummitSimulation:
     """物理线程持续运行；同一时间只允许一个动作规划、播放或平滑释放。"""
 

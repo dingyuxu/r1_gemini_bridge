@@ -1,261 +1,302 @@
-import { $, icon, sound, openCamera, jpeg, submitFrame, toast, modelStatus } from './common.js';
-import { fillModels, shortName } from './model-list.js';
+// Counter mode: answer on the third beat, as soon as the player's hand shape is
+// confirmed. Score once the matching robot hand has actually been rendered.
+import { $, modelStatus, sound, toast } from './common.js';
+import * as hand from './hand-input.js';
+import { followRhythm, startWarmup, stopWarmup } from './rhythm.js';
+import { startLog, setupLog, holdMs, resetPlayer } from './round-log.js';
+import { currentPlayer, newPlayer, outcome, roundId, saveRound, setupScores } from './scoreboard.js';
 
-const moves = ['rock', 'scissors', 'paper'];
-const names = {rock: '石头', scissors: '剪刀', paper: '布'};
-// 与 rps_game.py 的 BEATS 一致：确认玩家出拳后，机器人出克制它的手势。
-const counter = {rock: 'paper', scissors: 'rock', paper: 'scissors'};
-const arena = $('#arena'), start = $('#start');
-const video = $('#camera'), skeleton = $('#skeleton');
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-const selector = $('#gameModel');
-const hints = {
-  get cloud() { return `在 GO 时出拳，每局仅发送一张画面给 ${selector.selectedOptions[0].text}`; },
-  local: '在 GO 时出拳，画面仅在本机用 MediaPipe 识别',
-  manual: '点击手势，或按 1、2、3 出拳',
-};
-const modes = document.querySelectorAll('[data-mode]');
-let mode = 'cloud', round = 0, active, configured;
-for (const move of moves) new Image().src = `art/bot-${move}.webp`;
-
-function buttons(busy, again = false) {
-  const manual = mode === 'manual';
-  selector.disabled = busy || !configured;
-  selector.parentElement.hidden = mode !== 'cloud';
-  start.hidden = manual;
-  $('#choices').hidden = !manual;
-  for (const button of $('#choices').children) button.disabled = busy;
-  start.classList.toggle('cancel', busy);
-  icon(start, busy ? 'close' : 'play');
-  $('#start span').textContent = busy ? '取消对战' : again ? '再来一局' : '开始对战';
-  $('#start kbd').textContent = busy ? 'Esc' : 'Space';
+const names = {rock:'石头', scissors:'剪刀', paper:'布'};
+const counter = {rock:'paper', paper:'scissors', scissors:'rock'};
+const outcomes = {wins:'你赢了！',losses:'这一局我赢了！',draws:'平局！'};
+const sources = {manual:'手动出拳',speech:'口述出拳',camera:'镜头识别'};
+const verdicts = {wins:'你赢',losses:'机器人赢',draws:'平局'};
+const bar = $('#roundBar'), video = $('#eyes'), hint = $('#gameHint'), count = $('#count');
+const list = $('#roundHistory');
+const choices = bar.querySelectorAll('[data-gesture]');
+const preview = $('#lens small');
+function tracking(label) {
+  if (preview.textContent !== label) preview.textContent = label;
+}
+const logs = new Map(), printed = new Map();
+let match, round, world, report, listening = false, lastResult = null, played = 0;
+let score = {wins:0,losses:0,draws:0};
+modelStatus.then(status => { if (status.browser_hand) hand.warmUp(); }).catch(() => {});
+setupScores();
+setupLog(correct);
+for (const box of [$('#logConsent'), $('#handPixels')]) {
+  box.addEventListener('change', () => {
+    if (!box.checked) $('#recordState').hidden = true;
+  });
 }
 
-function hands(human, robot) {
-  $('#you').src = `art/you-${human}.webp`;
-  $('#bot').src = `art/bot-${robot}.webp`;
-  $('#you').alt = `玩家的${names[human]}`;
-  $('#bot').alt = `机器人的${names[robot]}`;
+export function playing() { return !bar.hidden; }
+function cameraReady() { return !!video.srcObject && video.readyState >= 2 && !video.paused; }
+export function microphoneChanged(enabled) {
+  listening = enabled;
+  updateWarmup();
+}
+function updateWarmup() {
+  if (listening && cameraReady() && !match) startWarmup(video);
+  else stopWarmup();
 }
 
+// Recognize invitations and spoken moves even when Live answers without a tool call.
+// Do not turn a question about the rules, a negation or a partial transcript into a throw.
+export function intent(text) {
+  const words = text.toLowerCase().replace(/^(?:你好|嗨|嘿)?(?:小?机器人|gemini|谷歌)?/, '')
+    .replaceAll('剪子','剪刀').replaceAll('石頭','石头');
+  if (playing() && /^(?:我们|咱们)?(?:退出|不玩了|结束|停止|别玩了|不玩|先不玩|暂停|停一下|停)(?:猜拳|石头剪刀布|游戏)?(?:了|吧)?$/.test(words)) return 'stop';
+  if (playing() && /^(?:再来|再来一局|再来一次|再来一把|再玩一次|继续|开始|准备好了|出拳|again)$/.test(words)) return 'start';
+  const match = /^(?:我(?:这次|这局|这一局|要|选择)?(?:出|选)(?:的是|的|一个|个)?|出)?(石头|剪刀|布|rock|paper|scissors)(?:了|吧|啊)?$/.exec(words);
+  // The chant can arrive as three separate transcripts. With the camera on,
+  // only an explicit “我出…” can override the hand detector.
+  if (match && (words.startsWith('我') || (playing() && !cameraReady()))) return ({石头:'rock',剪刀:'scissors',布:'paper'})[match[1]] || match[1];
+  const invitation = /^(?:请|可以|能不能|你能|我们|咱俩|咱们|大家|一起|跟我|和我|陪我|我要|我想|想|我跟你|跟你|和你|来吧|来|玩|一下|下|一个|一局|个|一把|再|场|一场|开始|打|进行){0,12}(?:猜拳|划拳|石头剪刀布)(?:的?游戏|对战|吧|呀|好吗|好嘛|吗|来一局|好不好|一下|一把){0,4}$/;
+  if (invitation.test(words) || /^(?:let['’]?s)?(?:play)?rockpaperscissors$/.test(words)) return 'start';
+  return null;
+}
+function buttons(busy) {
+  for (const button of choices) button.disabled = busy;
+  $('#again').disabled = busy;
+}
+function endRound() {
+  const job = round;
+  round = null;
+  job?.capture?.abort();
+  job?.log?.cancel();
+  count.hidden = $('#recordState').hidden = true;
+  tracking('摄像头预览');
+  buttons(false);
+}
 function cancel() {
-  active?.abort();
-  active = null;
-  skeleton.getContext('2d').clearRect(0, 0, skeleton.width, skeleton.height);
-  $('.preview').hidden = $('#count').hidden = true;
-  $('.clash img').hidden = false;
-  arena.classList.remove('filming', 'playing');
+  endRound();
+  const owner = match;
+  match = null;
+  owner?.abort();
 }
-
-function idle() {
+function clearPlayer() {
+  score = {wins:0,losses:0,draws:0};
+  lastResult = null;
+  logs.clear();
+  printed.clear();
+  played = 0;
+  list.replaceChildren();
+  resetPlayer();
+}
+export function leave() {
+  if (playing()) clearPlayer();
   cancel();
-  arena.classList.remove('result');
-  $('#humanThrow').hidden = $('#botThrow').hidden = $('#outcome').hidden = true;
-  $('#round').textContent = `ROUND ${String(round + 1).padStart(2, '0')}`;
-  hands('rock', counter.rock);
-  buttons(false, round > 0);
-  $('#action').hidden = true;
-  $('#gameHint').textContent = hints[mode];
+  bar.hidden = true;
+  $('.quick').hidden = false;
+  updateWarmup();
 }
-
-function reset() {
-  round = 0;
-  $('#theirs').textContent = '0';
-  idle();
+function scoreboard() {
+  $('#roundLabel').textContent = `你 ${score.wins} : ${score.losses} 机器人 · ${score.draws} 平`;
 }
-
-function setMode(next) {
-  if (next === 'cloud' && !configured) return toast('请先配置模型凭据并重启服务');
-  mode = next;
-  for (const button of modes) button.ariaPressed = String(button.dataset.mode === mode);
-  idle();
+function describe(entry) {
+  const result = outcome(entry.move,entry.robot);
+  return `你出${names[entry.move]}，我出${names[entry.robot]}。${outcomes[result]}`;
 }
-
-function showResult(human, decision = null) {
-  if (!moves.includes(human)) return idle();
-  cancel();
-  const robot = decision?.robot_gesture === counter[human] ? decision.robot_gesture : counter[human];
-  hands(human, robot);
-  round++;
-  $('#theirs').textContent = round;
-  $('#humanThrow').textContent = names[human];
-  $('#botThrow').textContent = names[robot];
-  $('#humanThrow').hidden = $('#botThrow').hidden = $('#outcome').hidden = false;
-  arena.classList.add('result');
-  buttons(false, true);
-  const source = decision ? `${shortName(selector.value)} ${decision.corrected ? '识别 · 规则修正' : '识别与决策'}`
-    : (mode === 'manual' ? '手动出拳' : '本地 MediaPipe');
-  $('#gameHint').textContent = `${source}　·　玩家出${names[human]} → 机器人出${names[robot]}`;
-  if (decision) {
-    $('#action').textContent = `${decision.action}()`;
-    $('#action').hidden = false;
-  }
-  sound([523, 659, 784, 1047]);
-}
-
-function draw(points) {
-  const ctx = skeleton.getContext('2d');
-  const {width, height} = skeleton;
-  ctx.clearRect(0, 0, width, height);
-  if (points.length !== 21) return;
-  ctx.lineWidth = 4;
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = '#42ffd4';
-  ctx.fillStyle = '#fff';
-  ctx.beginPath();
-  for (const finger of [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]]) {
-    finger.forEach((index, i) => {
-      const [x, y] = points[index];
-      if (i) ctx.lineTo(x * width, y * height); else ctx.moveTo(x * width, y * height);
-    });
-  }
-  ctx.stroke();
-  for (const [x, y] of points) {
-    ctx.beginPath();
-    ctx.arc(x * width, y * height, 5, 0, 2 * Math.PI);
-    ctx.fill();
-  }
-}
-
-async function observe(signal) {
-  const frame = await jpeg(video, 640);
-  const result = await submitFrame('/api/gesture', frame, signal);
-  signal.throwIfAborted();
-  draw(result.landmarks);
-  return result.gesture;
-}
-
-async function playCloud(signal, stopCamera) {
-  const model = selector.value, label = shortName(model);
-  // 定格可见画面立即关闭相机；只发送这一帧，不把 MediaPipe 的判断作为提示。
-  skeleton.getContext('2d').drawImage(video, 0, 0);
-  stopCamera();
-  $('#count').textContent = '…';
-  $('#gameHint').textContent = `已定格 · ${label} 正在识别手势并选择反制动作…`;
-  const frame = await jpeg(skeleton, 960);
-  signal.throwIfAborted();
-  let decision;
-  try {
-    decision = await submitFrame(`/api/rps/${model}`, frame, signal);
-  } catch (error) {
-    signal.throwIfAborted();
-    // 用同一帧在 Mac 上尝试一次，后续回合保持本地模式，直到用户主动切换。
-    const reason = error instanceof TypeError ? `${label} 请求失败` : error.message;
-    $('#gameHint').textContent = `${label} 不可用，正在本机识别同一张画面…`;
-    let result;
-    try {
-      result = await submitFrame('/api/gesture', frame, signal);
-    } catch {
-      signal.throwIfAborted();
-      setMode('manual');
-      $('#gameHint').textContent = `${reason}。本地识别也不可用，已切换到手动出拳`;
-      return;
+// Every round of the current player stays on screen, newest first. The time is
+// from the third downstroke to the robot's hand being drawn.
+function print(entry, lag) {
+  let line = printed.get(entry.id);
+  if (!line) {
+    line = {row:document.createElement('li'), number:++played, lag};
+    printed.set(entry.id,line);
+    list.prepend(line.row);
+    list.scrollTop = 0;
+    if (printed.size > 200) {
+      const [oldest,{row}] = printed.entries().next().value;
+      printed.delete(oldest);
+      row.remove();
     }
-    signal.throwIfAborted();
-    setMode('local');
-    toast(`${reason}。已切换到本地识别`);
-    if (result.gesture) return showResult(result.gesture);
-    $('#gameHint').textContent = '本机也没看清手势，本局不计分，请重新出拳';
-    return;
   }
-  signal.throwIfAborted();
-  if (decision.human_gesture === 'unknown') {
-    idle();
-    $('#gameHint').textContent = `${label} 没看清手势，本局不计分。请在画面中央只展示一只手`;
-    return;
-  }
-  showResult(decision.human_gesture, decision);
+  const result = outcome(entry.move,entry.robot);
+  line.row.dataset.outcome = result;
+  line.row.textContent = `第 ${line.number} 局　你：${names[entry.move]}　机器人：${names[entry.robot]}　${verdicts[result]}` +
+    `　· ${sources[entry.source]}` + (line.lag == null ? '' : ` · 反应 ${line.lag} ms`);
 }
-
-async function playCamera(signal) {
-  const useCloud = mode === 'cloud';
-  $('#gameHint').textContent = `请允许使用摄像头 · ${hints[mode]}`;
-  const stopCamera = await openCamera(video, signal);
-  signal.throwIfAborted();
-  skeleton.width = video.videoWidth;
-  skeleton.height = video.videoHeight;
-  draw([]);
-  arena.classList.add('filming');
-  $('.preview').classList.toggle('single', useCloud);
-  $('.preview').hidden = false;
-  if (!useCloud) {
-    $('#gameHint').textContent = '正在准备本地手势识别，请将一只手放入画面';
-    await observe(signal); // 等模型加载完成再开始倒计时
-  }
-  $('#gameHint').textContent = '准备好，在 GO 时出拳并保持手势';
-  $('.clash img').hidden = true;
-  $('#count').hidden = false;
-  let previous, candidate, since;
-  const go = performance.now() + 3000;
-  while (!signal.aborted && performance.now() < go + 4500) {
-    const time = performance.now();
-    const count = Math.max(0, Math.ceil((go - time) / 1000));
-    if (count !== previous) {
-      previous = count;
-      $('#count').classList.toggle('go', !count);
-      $('#count').textContent = count || 'GO!';
-      sound([count ? 440 : 880]);
-      if (!count) $('#gameHint').textContent = '现在出拳！保持手势，直到识别成功';
-    }
-    if (useCloud) {
-      if (time >= go + 650) return playCloud(signal, stopCamera);
-      await wait(40);
-      continue;
-    }
-    const move = await observe(signal);
-    if (time >= go && move) {
-      if (candidate !== move) { since = time; candidate = move; }
-      if (time - since >= (move === 'rock' ? 300 : 130)) return showResult(move);
-    } else candidate = null;
-    await wait(55);
-  }
-  if (!signal.aborted) {
-    idle();
-    $('#gameHint').textContent = '没看清这次出拳，请把手放在画面中央再试一次，或切换到手动出拳';
-  }
+function correct(id, move) {
+  const entry = logs.get(id);
+  if (!entry || entry.move === move || !Object.hasOwn(names,move)) return;
+  score[outcome(entry.move,entry.robot)]--;
+  entry.move = move;
+  score[outcome(entry.move,entry.robot)]++;
+  scoreboard();
+  print(entry);
+  if (lastResult === id) hint.textContent = '已校正 · ' + describe(entry);
+  saveRound({...entry,correction:true});
+  toast('已校正本局手势和战绩');
 }
-
-async function play(move) {
-  if (active) return;
-  idle();
-  active = new AbortController();
-  const {signal} = active;
-  hands('rock', 'rock');
-  arena.classList.add('playing');
+function scoreShown(job) {
+  if (!job || job !== round || job.revealed || !job.move) return;
+  job.revealed = true;
+  const {id,player,move,robot,source} = job;
+  const entry = {id,player,move,robot,source};
+  score[outcome(move,robot)]++;
+  scoreboard();
+  lastResult = id;
+  const result = describe(entry);
+  hint.textContent = `${sources[source]} · ${result}` + (cameraReady() ? ' 继续挥拳即可。' : ' 继续出拳即可。');
+  const now = performance.now();
+  hint.title = job.cue == null ? '' : `第三挥到亮手 ${Math.round(now-job.cue)} ms · ` +
+    `识别确认到亮手 ${Math.round(now-job.recognized)} ms` +
+    (job.firstStable == null ? '' : ` · 稳定手势首帧到亮手 ${Math.round(now-job.firstStable)} ms`);
+  print(entry, job.cue == null ? null : Math.round(now-job.cue));
+  buttons(false);
+  sound([523,659,784]);
+  saveRound(entry);
+  if (job.log && source === 'camera') {
+    logs.set(id,entry);
+    if (logs.size > 50) logs.delete(logs.keys().next().value);
+    job.log.finish({id,move,robot,cue:job.cue});
+    job.log = null;
+  }
+  $('#recordState').hidden = true;
+  report(result, `【猜拳结果】玩家出${names[move]}，机器人出${names[robot]}，${({wins:'玩家获胜',losses:'机器人获胜',draws:'平局'})[outcome(move,robot)]}。只播报，本局已自动衔接下一局。`);
+  // Listen immediately, even while the robot still displays its last throw.
+  if (round === job) arm(null,null,true);
+}
+function choose(job, move, source) {
+  if (job !== round || job.move || !Object.hasOwn(names,move)) return;
+  if (job.cue != null && source !== 'camera') return; // Don't replace a pending camera vote.
+  if (source !== 'camera') {
+    stopWarmup();
+    job.log?.cancel(); job.log = null;
+    $('#recordState').hidden = true;
+  }
+  Object.assign(job,{move,source,robot:counter[move],recognized:performance.now()});
+  job.capture?.abort();
+  // On camera the third beat and the verdict can share a frame: leave「布！」up
+  // until the robot's hand is drawn.
+  if (source !== 'camera') count.hidden = true;
   buttons(true);
-  sound([392]);
-  if (move) {
-    $('#gameHint').textContent = '出拳！';
-    await wait(520);
-    if (!signal.aborted) showResult(move);
-    return;
-  }
+  hint.textContent = `你出${names[move]}。看我的右手！`;
+}
+async function capture(job, freshRound) {
+  if (job.move || job.capture || !cameraReady()) return;
+  const reader = job.capture = new AbortController();
+  const current = () => job === round && !reader.signal.aborted && job.capture === reader;
+  if (!freshRound) hint.textContent = '握拳轻挥三次，第三下直接出拳，不用停。说「不玩了」退出。';
+  tracking('请握拳');
+  let previous = 0, started = false;
   try {
-    await playCamera(signal);
-  } catch (error) {
-    if (signal.aborted) return;
-    const message = mode === 'local' && video.srcObject ? '手势识别不可用，请检查本地模型' : '摄像头不可用，请检查浏览器权限';
-    setMode('manual');
-    $('#gameHint').textContent = `${message}。已切换到手动出拳`;
+    const result = await followRhythm(video,reader.signal, sample => {
+      if (!current()) return;
+      job.height = sample.height;
+      job.firstStable = sample.firstStable;
+      if (sample.missing && !sample.ready) tracking('手移回镜头');
+      else if (sample.beats === 3) tracking('亮出手势');
+      else if (sample.preparing || sample.beats) tracking('正在跟手');
+      else if (sample.ready) tracking('握拳就绪');
+      else tracking('请握拳');
+      // Never start a recorder simply because the previous round ended. An
+      // actual lift is the start of the next round, including for consent.
+      if (!started && (sample.armed || sample.beats)) {
+        started = true;
+        hint.title = '';
+        hint.textContent = '跟上了，第三下直接出拳。';
+        job.log = startLog();
+        $('#recordState').textContent = $('#handPixels').checked ? '正在记录手部区域和骨架' : '正在记录手部骨架';
+        $('#recordState').hidden = !job.log;
+      } else if (started && !sample.beats && !sample.armed) {
+        started = false;
+        job.log?.cancel(); job.log = null;
+        $('#recordState').hidden = true;
+      }
+      job.log?.sample(sample);
+      if (sample.cue) {
+        job.cue = sample.time;
+        hint.textContent = '出拳！';
+        buttons(true);
+      }
+      if (sample.beats !== previous) {
+        previous = sample.beats;
+        count.hidden = !previous;
+        count.textContent = ['', '石头', '剪刀', '布！'][previous];
+        if (previous) sound([previous === 3 ? 840 : 440]);
+      }
+    }, {holdMs:holdMs(), freshRound, continuous:true});
+    if (!current()) return;
+    if (result.move) {
+      job.cue = result.cue;
+      choose(job,result.move,'camera');
+    } else {
+      if (result.source && cameraReady()) {
+        if (started) hint.textContent = '没看清，本局不计分。重新挥三次就好。';
+        arm(null,null,true);
+      } else {
+        endRound();
+        hint.textContent = '本机手势识别未就绪，请重试或点选手势。';
+      }
+    }
+  } catch {
+    if (current()) {
+      endRound();
+      hint.textContent = '手势识别暂不可用，本局不计分。可以点选手势。';
+    }
   }
 }
-
-selector.onchange = idle;
-modelStatus.then(status => {
-  configured = fillModels(selector, status, {er2:true, initial:'er2'});
-  if (mode === 'cloud') setMode(configured ? 'cloud' : 'local');
-}).catch(() => { if (mode === 'cloud') setMode('local'); });
-for (const button of modes) button.onclick = () => setMode(button.dataset.mode);
-$('#reset').onclick = () => { reset(); toast('比分已重置'); };
-start.onclick = () => active ? idle() : play();
-for (const button of $('#choices').children) button.onclick = () => play(button.dataset.gesture);
-
-export function leave() { if (active) idle(); }
-export function shortcut(event) {
-  if (event.code === 'Escape') leave();
-  if (event.code === 'Space' && mode !== 'manual') {
-    event.preventDefault();
-    if (!active) play();
+function arm(move, source, freshRound = false) {
+  endRound();
+  if (!freshRound) hint.title = '';
+  const job = round = {id:roundId(),player:currentPlayer(),height:.35};
+  if (move) choose(job,move,source);
+  else if (cameraReady()) capture(job,freshRound);
+  else if (!freshRound) hint.textContent = '开镜头后握拳上下挥三次，第三下直接出拳。也可以说「我出石头」或点选。';
+}
+async function start(move, source, restart=false) {
+  if (!playing()) return;
+  if (match) {
+    if (!round || restart) arm(move,source);
+    else if (move) choose(round,move,source);
+    return;
   }
-  if (mode === 'manual' && ['1', '2', '3'].includes(event.key)) play(moves[Number(event.key) - 1]);
+  // One animation owns the view until explicit exit. Round IDs, readers and
+  // logs change independently so closing a reader never zooms the camera out.
+  const owner = match = new AbortController();
+  arm(move,source);
+  try {
+    await world.playHand(() => round?.robot, owner.signal, move ? 430 : 690,
+      () => { if (match === owner) scoreShown(round); },
+      () => round?.capture ? (round.cue == null ? round.height : 0) : null);
+  } catch (error) {
+    if (match === owner) hint.textContent = `${error.name === 'AbortError' ? '动作中止' : error.message}，本局不计分。`;
+  } finally {
+    if (match === owner) { cancel(); updateWarmup(); }
+  }
+}
+export function cameraChanged() {
+  if (!cameraReady()) {
+    stopWarmup();
+    if (round?.capture && !round.move) {
+      endRound();
+      hint.textContent = '镜头已关闭。可以说「我出布」或点选手势。';
+    }
+  } else if (playing() && !round?.move) start(null,null,true);
+  else updateWarmup();
+}
+export function play(stage, move, onResult) {
+  if (move === 'stop') return leave();
+  world = stage; report = onResult;
+  if (!playing()) {
+    bar.hidden = false; $('.quick').hidden = true;
+    $('#roundLabel').textContent = '石头剪刀布 · 连续反制';
+  }
+  if (move === 'start') start();
+  else if (Object.hasOwn(names,move)) start(move, 'speech');
+}
+for (const button of choices) button.onclick = () => start(button.dataset.gesture, 'manual');
+$('#again').onclick = () => { stopWarmup(); start(null,null,true); };
+$('#nextPlayer').onclick = () => {
+  cancel(); stopWarmup(); clearPlayer(); newPlayer(); scoreboard(); start();
+  toast('已切换玩家，录像默认关闭');
+};
+$('#endGame').onclick = leave;
+export function shortcut(e) {
+  if (e.code === 'Space') { e.preventDefault(); $('#again').click(); }
+  else if (e.code === 'Escape') leave();
+  else if (/^[123]$/.test(e.key)) choices[Number(e.key)-1].click();
 }
